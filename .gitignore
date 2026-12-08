@@ -1,0 +1,33 @@
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# 向量库与数据
+data/chroma_db/
+data/uploads/*
+!data/uploads/.gitkeep
+
+# 模型缓存
+*.bin
+*.safetensors
+.huggingface/
+.cache/
+
+# IDE
+.idea/
+.vscode/
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 日志
+*.log
+logs/
+
+# 虚拟环境
+venv/
+env/
+.venv/
