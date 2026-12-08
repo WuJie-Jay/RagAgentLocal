@@ -24,6 +24,7 @@
 
 ## 📁 项目结构
 
+```
 RagAgentLocal/
 ├── app/                    # 前端界面层
 │   └── streamlit_app.py    # Streamlit 可视化前端
@@ -48,6 +49,9 @@ RagAgentLocal/
 ├── start.py                # 一键启动脚本
 ├── requirements.txt        # 依赖清单
 └── README.md               # 项目说明
+```
+
+
 
 ## 🚀 快速开始
 
