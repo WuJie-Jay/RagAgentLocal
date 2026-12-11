@@ -1,7 +1,6 @@
 """
 企业级智能知识库 Agent 系统 - Streamlit 前端
-修复：发送后无空白、实时逐字打字、历史消息不消失
-侧边栏功能完全保留，不改动原有正常功能
+标题统一优化 | 清空对话越界修复 | 发送打断不丢失
 """
 import streamlit as st
 import requests
@@ -31,7 +30,8 @@ def init_session_state():
         "show_stats_info": False,
         "stats_data": {},
         "show_delete_confirm": False,
-        "is_generating": False  # 标记是否正在生成回答
+        "is_generating": False,
+        "temp_answer": ""
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -83,10 +83,9 @@ if not st.session_state.kb_list_loaded:
     refresh_kb_list()
 
 
-# ===================== 侧边栏：完全保留原有功能，不做任何改动 =====================
+# ===================== 侧边栏 =====================
 with st.sidebar:
-    st.title("📚 知识库管理")
-    st.caption("企业级智能知识库 Agent")
+    st.markdown("### 🤖 企业级智能知识库 Agent 系统")
     st.divider()
 
     st.subheader("知识库管理")
@@ -109,6 +108,8 @@ with st.sidebar:
         st.session_state.show_stats_info = False
         st.session_state.show_delete_confirm = False
         st.session_state.stats_data = {}
+        st.session_state.is_generating = False
+        st.session_state.temp_answer = ""
         st.rerun()
 
     # 统计与删除
@@ -126,12 +127,11 @@ with st.sidebar:
     with col_delete:
         if st.button("🗑️ 删除", use_container_width=True, type="secondary"):
             if selected_kb == "default":
-                # ========== 修复点：用toast悬浮提示，非常态显示 ==========
                 st.toast("默认知识库不可删除", icon="⚠️")
             else:
                 st.session_state.show_delete_confirm = True
 
-    # 统计结果卡片（与按钮组同宽对齐）
+    # 统计结果卡片
     if st.session_state.show_stats_info:
         stats_card = st.container(border=True)
         with stats_card:
@@ -143,7 +143,7 @@ with st.sidebar:
                 st.metric("文档块数", f"{data.get('chunk_count', '未知')} 条")
                 st.metric("向量维度", data.get('embedding_dim', '未知'))
 
-    # 删除确认卡片（与按钮组同宽对齐，取消后自动消失）
+    # 删除确认卡片
     if st.session_state.show_delete_confirm:
         warn_card = st.container(border=True)
         with warn_card:
@@ -160,7 +160,9 @@ with st.sidebar:
                         refresh_kb_list()
                         st.session_state.messages = []
                         st.session_state.session_id = str(uuid.uuid4())
-                        time.sleep(0.5)
+                        st.session_state.is_generating = False
+                        st.session_state.temp_answer = ""
+                        time.sleep(0.3)
                         st.rerun()
                     else:
                         st.error(f"删除失败：{res.get('message', '未知错误')}")
@@ -168,6 +170,7 @@ with st.sidebar:
                 if st.button("取消", use_container_width=True):
                     st.session_state.show_delete_confirm = False
                     st.rerun()
+
     st.divider()
 
     st.subheader("构建知识库")
@@ -198,16 +201,18 @@ with st.sidebar:
 
     st.divider()
 
+    # ========== 修复点1：清空对话同步重置生成状态 ==========
     if st.button("🗑️ 清空当前对话", use_container_width=True):
         st.session_state.messages = []
         st.session_state.session_id = str(uuid.uuid4())
+        st.session_state.is_generating = False
+        st.session_state.temp_answer = ""
         st.rerun()
 
     st.caption("v1.2.0 · 全本地化部署")
 
 
-# ===================== 主区域：对话界面（核心修复部分） =====================
-st.title("🤖 企业级智能知识库 Agent 系统")
+# ===================== 主区域 =====================
 st.caption(f"当前知识库：**{st.session_state.current_kb}** | 模式：Agent 智能体")
 st.divider()
 
@@ -215,24 +220,41 @@ if not st.session_state.kb_list_loaded:
     st.error("⚠️  后端服务未连接，请确认后端服务已启动且端口 8001 正常")
     st.stop()
 
-# ========== 第一步：先处理用户输入，把用户消息提前加入历史 ==========
+# 打断兜底：上次生成被中断时自动补入历史
+if st.session_state.is_generating and st.session_state.temp_answer:
+    st.session_state.messages.append({
+        "role": "assistant",
+        "content": st.session_state.temp_answer,
+        "contexts": []
+    })
+    st.session_state.is_generating = False
+    st.session_state.temp_answer = ""
+
+# 处理用户输入
 user_input = st.chat_input("请输入你的问题...")
 if user_input:
-    # 立刻追加用户消息到状态，保证渲染时能立刻显示
+    # 发新问题前先收尾上一轮未完成的回答
+    if st.session_state.is_generating and st.session_state.temp_answer:
+        st.session_state.messages.append({
+            "role": "assistant",
+            "content": st.session_state.temp_answer,
+            "contexts": []
+        })
+
     st.session_state.messages.append({
         "role": "user",
         "content": user_input
     })
-    st.session_state.is_generating = True  # 标记正在生成
+    st.session_state.is_generating = True
+    st.session_state.temp_answer = ""
     st.rerun()
 
-# ========== 第二步：渲染所有历史消息（包含刚发的用户消息） ==========
+# 渲染所有历史消息
 for idx, msg in enumerate(st.session_state.messages):
     msg_role = msg.get("role", "user")
     msg_content = msg.get("content", "")
     with st.chat_message(msg_role):
         st.markdown(msg_content)
-        # 助手消息展示原文溯源
         if msg_role == "assistant" and msg.get("contexts"):
             try:
                 with st.expander("📑 查看参考资料", expanded=False):
@@ -246,15 +268,20 @@ for idx, msg in enumerate(st.session_state.messages):
             except Exception:
                 pass
 
-# ========== 第三步：如果正在生成，执行助手回答的逐字渲染 ==========
+# ========== 修复点2：生成前增加非空校验，兜底防止越界 ==========
 if st.session_state.is_generating:
+    # 兜底：消息列表为空则直接终止生成
+    if not st.session_state.messages:
+        st.session_state.is_generating = False
+        st.session_state.temp_answer = ""
+        st.rerun()
+
     with st.chat_message("assistant"):
         message_placeholder = st.empty()
         full_answer = ""
         contexts = []
 
         with st.spinner("Agent 思考中..."):
-            # 取出最后一条用户问题
             last_user_msg = st.session_state.messages[-1]["content"]
             res = api_post("/api/agent/chat", {
                 "session_id": st.session_state.session_id,
@@ -268,11 +295,15 @@ if st.session_state.is_generating:
             else:
                 full_answer = res.get("message", "请求失败")
 
-        # 逐字打字效果
+        # 逐字打字 + 实时存盘，防止打断丢失
         for i in range(len(full_answer)):
-            message_placeholder.markdown(full_answer[:i+1] + "▌")
+            current_text = full_answer[:i+1]
+            message_placeholder.markdown(current_text + "▌")
+            st.session_state.temp_answer = current_text
             time.sleep(0.02)
+
         message_placeholder.markdown(full_answer)
+        st.session_state.temp_answer = full_answer
 
         # 获取参考资料
         ctx_res = api_post("/api/chat/qa", {
@@ -285,7 +316,7 @@ if st.session_state.is_generating:
         if ctx_res.get("code") == 200:
             contexts = ctx_res.get("data", {}).get("contexts", [])
 
-        # 渲染当前回答的溯源
+        # 渲染当前回答的参考资料
         if contexts:
             with st.expander("📑 查看参考资料", expanded=False):
                 for ctx_idx, ctx in enumerate(contexts, 1):
@@ -296,11 +327,12 @@ if st.session_state.is_generating:
                         st.caption(f"来源：{ctx['metadata'].get('source', '未知')}")
                     st.divider()
 
-    # 生成完成：把助手消息加入历史，重置生成标记
+    # 生成完成，正式存入历史
     st.session_state.messages.append({
         "role": "assistant",
         "content": full_answer,
         "contexts": contexts
     })
     st.session_state.is_generating = False
+    st.session_state.temp_answer = ""
     st.rerun()

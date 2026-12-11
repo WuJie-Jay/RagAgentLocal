@@ -37,16 +37,8 @@ class RagService:
         return_context: bool = False
     ):
         """
-        RAG 问答统一入口
-        :param query: 用户问题
-        :param collection_name: 知识库集合名
-        :param top_k: 最终返回片段数
-        :param mode: 检索模式 vector / ensemble
-        :param enable_rerank: 是否开启二阶段精排
-        :param enable_rewrite: 是否开启查询改写
-        :param history: 对话历史，用于查询改写
-        :param return_context: 是否返回参考片段等上下文
-        :return: 默认返回答案字符串；return_context=True 返回字典
+        RAG 问答主入口
+        :param return_context: 是否返回参考上下文，用于前端溯源
         """
         # 参数优先级：传参 > 全局配置 > 默认值
         collection_name = collection_name or RAG_DEFAULT_COLLECTION
@@ -55,7 +47,7 @@ class RagService:
         enable_rewrite = enable_rewrite if enable_rewrite is not None else RAG_ENABLE_REWRITE
         top_k = top_k or RAG_DEFAULT_TOP_K
 
-        # 1. 查询改写（仅作用于检索环节）
+        # 1. 查询改写
         search_query = query
         if enable_rewrite and history:
             search_query = rewrite_query(query, history)
@@ -74,27 +66,45 @@ class RagService:
 
         # 4. 拼接上下文
         context_segments = []
+        contexts_for_return = []
         for idx, doc in enumerate(docs, 1):
             context_segments.append(f"[资料{idx}]\n{doc.page_content}")
+            contexts_for_return.append({
+                "content": doc.page_content,
+                "metadata": doc.metadata
+            })
         context = "\n\n".join(context_segments)
 
-        # 5. 大模型生成答案
+        # 5. 大模型生成
         prompt = ChatPromptTemplate.from_template(RAG_CHAT_PROMPT)
         chain = prompt | get_llm() | StrOutputParser()
         answer = chain.invoke({"context": context, "question": query})
 
-        # 6. 返回结果
+        # ========== 新增：答案相关性自检兜底 ==========
+        answer = answer.strip()
+        # 触发拒答的场景：明确拒答、答案过短、上下文无匹配关键词
+        if "未提及相关内容" in answer or "无法为您解答" in answer:
+            final_answer = answer
+        else:
+            # 简单关键词覆盖率校验：答案中核心词汇在上下文中的匹配比例
+            answer_words = set([w for w in answer if len(w) > 1])
+            context_words = set(context)
+            if answer_words and context_words:
+                overlap = len(answer_words & context_words) / len(answer_words)
+                # 覆盖率低于阈值，判定为幻觉风险，降级拒答
+                if overlap < 0.2 and len(answer) > 20:
+                    final_answer = "参考资料中未提及相关内容，无法为您解答"
+                else:
+                    final_answer = answer
+            else:
+                final_answer = answer
+
         if return_context:
             return {
-                "answer": answer,
-                "query": query,
-                "search_query": search_query,
-                "contexts": [
-                    {"content": doc.page_content, "metadata": doc.metadata}
-                    for doc in docs
-                ]
+                "answer": final_answer,
+                "contexts": contexts_for_return
             }
-        return answer
+        return final_answer
 
     @staticmethod
     def debug_retrieve(

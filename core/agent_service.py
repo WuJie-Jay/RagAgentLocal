@@ -1,7 +1,7 @@
 """
 Agent 业务服务层
+v1.1.0 效果优化版：精细化工具描述 + Few-shot示例 + 格式容错升级
 基于 ReAct 思考框架，支持可插拔工具注册、多轮记忆、三级容错机制
-与 RagService、DocumentService 对齐分层规范
 """
 import json
 import re
@@ -10,11 +10,14 @@ from langchain_core.tools import tool
 from langchain_ollama import OllamaLLM
 
 from core.rag_service import RagService
+from utils.rag_base import get_llm, get_chroma_client
 from config.settings import (
     LLM_MODEL,
     LLM_TEMPERATURE,
     OLLAMA_BASE_URL,
-    CHROMA_PERSIST_DIR
+    CHROMA_PERSIST_DIR,
+    AGENT_DEFAULT_MAX_STEPS,
+    AGENT_FORMAT_RETRY_TIMES
 )
 
 
@@ -29,12 +32,8 @@ class AgentService:
         self.collection_name = collection_name
         self.chat_history = chat_history or []
 
-        # 初始化模型
-        self.llm = OllamaLLM(
-            model=LLM_MODEL,
-            base_url=OLLAMA_BASE_URL,
-            temperature=LLM_TEMPERATURE
-        )
+        # 初始化模型（复用全局 LLM 单例，避免每次对话重复新建连接）
+        self.llm = get_llm()
 
         # 工具注册中心
         self.tools = []
@@ -45,8 +44,8 @@ class AgentService:
         self.system_prompt = self._build_system_prompt()
 
         # 容错配置
-        self.max_format_retry = 2  # 格式错误最大重试次数
-        self.max_steps = 5        # 最大思考步数
+        self.max_format_retry = AGENT_FORMAT_RETRY_TIMES
+        self.max_steps = AGENT_DEFAULT_MAX_STEPS
 
     # ===================== 工具注册 =====================
     def _register_default_tools(self):
@@ -67,7 +66,7 @@ class AgentService:
         self.tool_map[tool_obj.name] = tool_obj
 
     def _build_system_prompt(self) -> str:
-        """动态生成带工具信息的系统提示词"""
+        """动态生成带工具信息 + Few-shot 示例的系统提示词"""
         tool_names = ", ".join([t.name for t in self.tools])
         tool_descs = "\n".join([f"- {t.name}: {t.description}" for t in self.tools])
 
@@ -84,23 +83,39 @@ Final Answer: 你的最终答案
 
 【硬性规则 - 违反会导致严重错误】
 1. 必须严格按照上面的格式输出，不要多余内容
-2. 常识类问题直接回答，不要调用知识库工具
+2. 常识类、闲聊类问题直接回答，不要调用工具
 3. 一次只能调用一个工具，必须传入正确的参数名和参数值
-4. ⚠️ 绝对禁止自行生成 Observation 内容，Observation 只能由系统返回给你，自己编造的结果无效
+4. ⚠️ 绝对禁止自行生成 Observation 内容，Observation 只能由系统返回，自己编造的结果无效
 5. 工具调用失败就根据错误信息调整参数，不要强行回答
-6. RAG 技术、知识库相关的专业问题，必须调用 knowledge_base_qa 工具查询，禁止直接回答
+6. 知识库内的专业问题必须调用 knowledge_base_qa 查询，禁止用自身知识回答
 7. 一次只能输出一步：要么输出 Thought+Action+Action Input，要么输出 Thought+Final Answer
 
-可用工具列表：
+【可用工具列表】
 {tool_descs}
+
+【正确示例 1：知识库查询】
+Thought: 用户问的是系统产品定义，属于知识库内的专业内容，需要调用知识库查询
+Action: knowledge_base_qa
+Action Input: {{"question": "本系统的产品定义是什么"}}
+Observation: 【知识库查询成功】本系统是一款企业级本地化智能知识库系统...
+Thought: 我已经收集到足够信息，可以给出最终答案
+Final Answer: 本系统是一款企业级本地化智能知识库系统...
+
+【正确示例 2：数学计算】
+Thought: 用户需要计算数学表达式，应该调用计算器工具
+Action: calculator
+Action Input: {{"expression": "256 * 12"}}
+Observation: 计算成功，结果：3072
+Thought: 我已经收集到足够信息，可以给出最终答案
+Final Answer: 256 乘以 12 的结果是 3072。
 """
 
-    # ===================== 输出解析 =====================
+    # ===================== 输出解析（容错升级版） =====================
     @staticmethod
     def _parse_action(response: str) -> dict:
         """
         解析模型输出，提取动作或最终答案
-        内置幻觉截断：自动丢弃模型编造的 Observation
+        内置幻觉截断 + JSON 格式容错修正
         """
         # 强制截断：Observation 之后的内容全部丢弃（防止模型编造结果）
         obs_index = response.find("Observation:")
@@ -110,16 +125,32 @@ Final Answer: 你的最终答案
         # 优先匹配工具调用
         action_match = re.search(r"Action:\s*(\w+)", response)
         input_match = re.search(r"Action Input:\s*(\{[\s\S]*?\})", response)
+
         if action_match and input_match:
+            tool_name = action_match.group(1).strip()
+            raw_params = input_match.group(1).strip()
+
+            # ========== JSON 格式容错修正 ==========
             try:
-                params = json.loads(input_match.group(1).strip())
-                return {
-                    "type": "action",
-                    "tool_name": action_match.group(1).strip(),
-                    "params": params
-                }
+                params = json.loads(raw_params)
             except json.JSONDecodeError:
-                return {"type": "error", "msg": "参数JSON格式错误，请修正后重新输出"}
+                # 修正1：单引号改双引号
+                raw_params_fixed = raw_params.replace("'", '"')
+                try:
+                    params = json.loads(raw_params_fixed)
+                except json.JSONDecodeError:
+                    # 修正2：补全缺失的引号
+                    try:
+                        raw_params_fixed = re.sub(r'(\w+)(?=\s*:)', r'"\1"', raw_params_fixed)
+                        params = json.loads(raw_params_fixed)
+                    except json.JSONDecodeError:
+                        return {"type": "error", "msg": "参数JSON格式错误，请修正后重新输出"}
+
+            return {
+                "type": "action",
+                "tool_name": tool_name,
+                "params": params
+            }
 
         # 匹配最终答案
         final_match = re.search(r"Final Answer:\s*(.+)", response, re.DOTALL)
@@ -155,18 +186,17 @@ Final Answer: 你的最终答案
             full_response = self.llm.invoke(history).strip()
             print(full_response)
 
-            # ========== 核心修复：截断幻觉内容再加入上下文 ==========
-            # 只保留 Thought + Action + Action Input，丢弃模型编造的 Observation 和后续幻觉
+            # 幻觉截断：丢弃模型编造的 Observation
             obs_index = full_response.find("Observation:")
             if obs_index != -1:
                 clean_response = full_response[:obs_index].strip()
             else:
                 clean_response = full_response.strip()
 
-            # 把干净的思考内容加入上下文，绝对不能把假 Observation 加进去
+            # 干净内容加入上下文
             history += f"{clean_response}\n"
 
-            # 解析输出（用截断后的内容解析）
+            # 解析输出
             result = self._parse_action(full_response)
 
             if result["type"] == "final":
@@ -183,12 +213,10 @@ Final Answer: 你的最终答案
                     if same_tool_count >= 3:
                         obs = "错误：已连续多次调用同一工具，无法获取更多信息，请直接给出最终答案"
                     else:
-                        # 执行工具
                         if tool_name not in self.tool_map:
                             obs = f"错误：不存在工具「{tool_name}」，请从可用工具中选择"
                         else:
                             try:
-                                # ========== 修复：工具调用兼容多余参数，避免模型乱传参报错 ==========
                                 obs = self.tool_map[tool_name].invoke(params)
                             except Exception as e:
                                 obs = f"工具执行失败：{str(e)}，请检查参数后重试"
@@ -205,7 +233,7 @@ Final Answer: 你的最终答案
 
                 print(f"Observation: {obs}")
                 history += f"Observation: {obs}\n"
-                format_retry = 0  # 成功调用后重置格式重试计数
+                format_retry = 0
 
             else:
                 # 格式错误，重试机制
@@ -224,10 +252,15 @@ _current_collection = "default"
 _current_chat_history = []
 
 
-# ===================== 工具定义（可插拔扩展） =====================
+# ===================== 工具定义（精细化描述） =====================
 @tool
 def calculator(expression: str) -> str:
-    """数学计算器工具。当需要进行数学计算、算术运算时调用，参数为合法的数学表达式字符串。"""
+    """
+    数学计算器工具。
+    【适用场景】需要进行数学计算、算术运算、数值求解时调用
+    【不适用场景】文字问题、概念查询、知识库问题
+    参数 expression 为合法的数学表达式字符串，例如 "256 * 12"
+    """
     try:
         result = eval(expression)
         return f"计算成功，结果：{result}"
@@ -237,7 +270,12 @@ def calculator(expression: str) -> str:
 
 @tool
 def get_current_time() -> str:
-    """获取当前系统时间，询问现在几点、当前时间时调用，无需参数。"""
+    """
+    获取当前系统时间工具。
+    【适用场景】询问现在几点、当前日期时间时调用
+    【不适用场景】历史时间、特定时区时间查询
+    无需传入任何参数
+    """
     from datetime import datetime
     return f"当前时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
 
@@ -246,8 +284,8 @@ def get_current_time() -> str:
 def knowledge_base_qa(question: str) -> str:
     """
     RAG知识库问答工具。
-    仅当用户询问知识库内的专业内容、文档信息时调用。
-    常识问题、通用知识禁止调用此工具。
+    【适用场景】用户询问知识库内的专业内容、文档定义、技术参数、系统架构等专业问题时调用
+    【不适用场景】常识问题、闲聊、计算、时间查询
     参数 question 为用户的问题字符串。
     """
     print(f"\n[工具调试] 知识库查询：{question}")
@@ -270,22 +308,21 @@ def knowledge_base_qa(question: str) -> str:
 @tool
 def get_kb_stats(**kwargs) -> str:
     """
-    获取当前知识库统计信息。
-    当用户询问知识库有多少文档、多少条数据、向量维度时调用，无需传任何参数。
+    获取当前知识库统计信息工具。
+    【适用场景】用户询问知识库有多少文档、多少条数据、向量维度、统计信息时调用
+    【不适用场景】问答、计算、闲聊
+    无需传入任何参数
     """
     try:
-        client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+        client = get_chroma_client()
         collection = client.get_collection(_current_collection)
         count = collection.count()
-
-        # ========== 修复：numpy 数组真值判断问题 ==========
-        sample = collection.get(limit=1, include=["embeddings"])
-        embeddings = sample.get("embeddings")
-        if embeddings is not None and len(embeddings) > 0 and embeddings[0] is not None:
-            dim = len(embeddings[0])
-        else:
-            dim = "未知"
-
+        dim = "未知"
+        if count > 0:
+            sample = collection.get(limit=1, include=["embeddings"])
+            embeddings = sample.get("embeddings")
+            if embeddings is not None and len(embeddings) > 0 and embeddings[0] is not None:
+                dim = len(embeddings[0])
         return f"知识库「{_current_collection}」统计：\n- 文档块总数：{count} 条\n- 向量维度：{dim}"
     except Exception as e:
         return f"获取统计失败：{str(e)}"
@@ -294,11 +331,13 @@ def get_kb_stats(**kwargs) -> str:
 @tool
 def list_collections(**kwargs) -> str:
     """
-    列出系统中所有已创建的知识库集合。
-    当用户询问有哪些知识库、有哪些集合时调用，无需传任何参数。
+    列出所有知识库集合工具。
+    【适用场景】用户询问有哪些知识库、有哪些集合、系统有哪些库时调用
+    【不适用场景】问答、计算、闲聊
+    无需传入任何参数
     """
     try:
-        client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+        client = get_chroma_client()
         collections = client.list_collections()
         names = [col.name for col in collections]
         if not names:
@@ -326,7 +365,7 @@ def run_react_agent(
 
 # ===================== 本地测试 =====================
 if __name__ == "__main__":
-    agent = AgentService(collection_name="test_md")
-    result = agent.chat("这个知识库有多少条数据？")
+    agent = AgentService(collection_name="md_kb")
+    result = agent.chat("本系统的产品定义是什么？")
     print("\n=== 最终输出 ===")
     print(result)

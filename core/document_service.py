@@ -29,8 +29,8 @@ class DocumentService:
         # 2. 智能分块
         chunks = split_documents(docs, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 
-        # 3. 向量化入库（复用原有 Chroma 入库逻辑）
-        build_vector_db(file_path, collection_name=collection_name)
+        # 3. 向量化入库（复用已分块结果，避免二次解析；复用原有 Chroma 入库逻辑）
+        build_vector_db(file_path, collection_name=collection_name, chunks=chunks)
 
         return {
             "success": True,
