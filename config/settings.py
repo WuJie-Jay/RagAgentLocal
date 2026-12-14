@@ -1,17 +1,18 @@
 """
 全局配置文件
-v1.1.0 效果优化版：调优后默认参数
+v1.3.0 容器化版：所有环境相关项支持环境变量覆盖（本地默认值保持不变）
 """
 import os
 
 # ===================== 路径配置 =====================
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-CHROMA_PERSIST_DIR = os.path.join(DATA_DIR, "chroma_db")
-UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
+DATA_DIR = os.getenv("DATA_DIR", os.path.join(BASE_DIR, "data"))
+CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", os.path.join(DATA_DIR, "chroma_db"))
+UPLOAD_DIR = os.getenv("UPLOAD_DIR", os.path.join(DATA_DIR, "uploads"))
 
 # ===================== 大模型配置 =====================
-OLLAMA_BASE_URL = "http://localhost:11434"
+# [v1.3.0 改动] 支持环境变量覆盖：容器内需指向宿主机 Ollama（host.docker.internal）
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 LLM_MODEL = "qwen2.5:7b-instruct-q4_K_M"
 LLM_TEMPERATURE = 0.1  # 优化：降低温度，减少幻觉
 LLM_MAX_TOKENS = 2048
@@ -57,8 +58,10 @@ RAG_ENABLE_REWRITE = True
 ENABLE_RETRIEVE_CACHE = True    # 检索结果内存缓存开关（相同问题直接命中，跳过向量化计算）
 RETRIEVE_CACHE_EXPIRE = 300     # 缓存过期时间（秒）
 
-# 重排序模型本地路径
-RERANK_MODEL_PATH = os.path.join(BASE_DIR, "models", "bge-reranker-base")
+# 重排序模型说明（v1.3.0）
+# 精排模型由 utils/rag_base.py 通过 HuggingFace 仓库名 "BAAI/bge-reranker-base" 加载，
+# 原 RERANK_MODEL_PATH 配置项从未被代码引用，已移除，避免误以为模型需放在 ./models 下。
+# 容器内复用宿主机缓存：挂载 ~/.cache/huggingface 并设置 HF_HUB_OFFLINE=1 即可离线加载。
 
 # ===================== Agent 配置 =====================
 AGENT_DEFAULT_MAX_STEPS = 5

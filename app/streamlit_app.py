@@ -7,6 +7,7 @@ import requests
 import json
 import uuid
 import time
+import os
 
 # ===================== 全局配置 =====================
 st.set_page_config(
@@ -16,7 +17,8 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-API_BASE = "http://localhost:8001"
+# [v1.3.0 改动] 支持环境变量覆盖：容器内由 compose 注入 API_BASE=http://backend:8001
+API_BASE = os.getenv("API_BASE", "http://localhost:8001")
 
 
 # ===================== 初始化会话状态 =====================
@@ -217,7 +219,7 @@ st.caption(f"当前知识库：**{st.session_state.current_kb}** | 模式：Agen
 st.divider()
 
 if not st.session_state.kb_list_loaded:
-    st.error("⚠️  后端服务未连接，请确认后端服务已启动且端口 8001 正常")
+    st.error(f"⚠️  后端服务未连接，请确认后端服务已启动且可访问 {API_BASE}")
     st.stop()
 
 # 打断兜底：上次生成被中断时自动补入历史

@@ -81,7 +81,7 @@ ollama pull qwen2.5:7b
 ollama pull nomic-embed-text
 ```
 
-### 4. 一键启动
+### 4. 一键启动（本地方式）
 
 ```
 python start.py
@@ -92,6 +92,23 @@ python start.py
 - 后端接口地址：[http://localhost:8001](http://localhost:8001/)
 - 后端接口文档：http://localhost:8001/docs
 - 前端界面地址：[http://localhost:8501](http://localhost:8501/)
+
+### 5. Docker 部署（方式二）
+
+前置条件：Docker Desktop 已启动、宿主机已装 Ollama 并拉好模型（推理仍由宿主机承担，容器只跑应用服务）。
+
+```bash
+# 首次：国内网络先拉基础镜像并打标签
+docker pull docker.m.daocloud.io/library/python:3.10-slim
+docker tag docker.m.daocloud.io/library/python:3.10-slim python:3.10-slim
+
+# 构建并启动
+docker compose up -d --build
+```
+
+启动后同样访问 http://localhost:8501 与 http://localhost:8001/docs。向量库数据通过 `./data` 挂载持久化，`docker compose down` 不会丢数据。
+
+完整说明（配置项、运维命令、故障排查）见 [docs/Docker部署指南.md](docs/Docker部署指南.md)。
 
 ## 📖 使用说明
 

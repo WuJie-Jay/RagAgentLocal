@@ -1,0 +1,34 @@
+# ========== 版本控制与 IDE ==========
+.git
+.gitignore
+.idea
+.vscode
+
+# ========== 运行期数据（必须挂卷，不能进镜像） ==========
+data/chroma_db
+data/uploads
+*.log
+logs
+
+# ========== Python 缓存与虚拟环境 ==========
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.venv
+venv
+env
+
+# ========== 本地模型与模型缓存（用挂载复用宿主机缓存） ==========
+models
+.cache
+.huggingface
+
+# ========== 文档与说明（运行时不需要） ==========
+docs
+*.md
+!README.md
+
+# ========== Windows / macOS 杂项 ==========
+.DS_Store
+Thumbs.db
