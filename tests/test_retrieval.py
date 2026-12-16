@@ -28,6 +28,19 @@ class TestRRFFuse:
         fused = rag_base.rrf_fuse([vector_docs, bm25_docs])
         assert len(fused) == len({d.page_content for d in fused}) == 3
 
+    def test_same_content_different_source_kept_separately(self):
+        """同内容不同来源不再被合并，避免丢失溯源信息"""
+        vector_docs = [_doc("相同的段落", source="a.md")]
+        bm25_docs = [_doc("相同的段落", source="b.md")]
+
+        fused = rag_base.rrf_fuse([vector_docs, bm25_docs])
+        assert len(fused) == 2
+        assert {d.metadata["source"] for d in fused} == {"a.md", "b.md"}
+
+    def test_doc_without_metadata_still_works(self):
+        d = Document(page_content="无元信息片段")
+        assert len(rag_base.rrf_fuse([[d], [d]])) == 1
+
     def test_default_equal_weights(self):
         fused = rag_base.rrf_fuse([[_doc("x")], [_doc("y")]])
         assert {d.page_content for d in fused} == {"x", "y"}
