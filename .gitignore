@@ -4,6 +4,12 @@ __pycache__/
 *.pyo
 *.pyd
 
+# 测试缓存与覆盖率产物
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+
 # 向量库与数据
 data/chroma_db/
 data/uploads/*

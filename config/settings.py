@@ -10,6 +10,18 @@ DATA_DIR = os.getenv("DATA_DIR", os.path.join(BASE_DIR, "data"))
 CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", os.path.join(DATA_DIR, "chroma_db"))
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", os.path.join(DATA_DIR, "uploads"))
 
+# ===================== 建库文件路径白名单 =====================
+# 建库接口只接受白名单目录下的文件，避免通过接口读取服务器上的任意文件。
+# 默认白名单：项目根目录 + 上传目录；如需指向外部资料盘，用环境变量覆盖（多个目录用系统路径分隔符隔开）。
+DEFAULT_ALLOWED_DOC_DIRS = os.pathsep.join([BASE_DIR, UPLOAD_DIR])
+ALLOWED_DOC_DIRS = [
+    os.path.abspath(os.path.expanduser(p.strip()))
+    for p in os.getenv("ALLOWED_DOC_DIRS", DEFAULT_ALLOWED_DOC_DIRS).split(os.pathsep)
+    if p.strip()
+]
+# 允许入库的文件类型：与 utils/document_loader.py 的解析器保持一致
+ALLOWED_DOC_EXTENSIONS = [".md", ".txt", ".pdf", ".docx"]
+
 # ===================== 大模型配置 =====================
 # [v1.3.0 改动] 支持环境变量覆盖：容器内需指向宿主机 Ollama（host.docker.internal）
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")

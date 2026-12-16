@@ -9,6 +9,7 @@ import time
 import re
 from typing import Optional, List, Dict
 
+import requests
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
@@ -20,6 +21,30 @@ from core.rag_service import RagService
 from core.document_service import document_service
 from core.agent_service import run_react_agent
 from api.error_codes import *
+from config.settings import (
+    ALLOWED_DOC_DIRS,
+    ALLOWED_DOC_EXTENSIONS,
+    CHROMA_PERSIST_DIR,
+    OLLAMA_BASE_URL,
+)
+
+# ===================== 连接类异常集合（按类型判错，文本匹配仅作兜底） =====================
+# v1.4.1：错误码识别从「异常文本包含 connection」改为「捕获具体异常类型」
+_CONNECT_EXCEPTIONS: tuple = ()
+try:
+    import httpx as _httpx
+    _CONNECT_EXCEPTIONS += (
+        _httpx.ConnectError,
+        _httpx.ConnectTimeout,
+        _httpx.ReadTimeout,
+        _httpx.RemoteProtocolError,
+    )
+except ImportError:  # pragma: no cover - httpx 为 FastAPI 测试依赖，正常存在
+    pass
+_CONNECT_EXCEPTIONS += (
+    requests.ConnectionError,
+    requests.Timeout,
+)
 
 # ===================== 应用初始化 =====================
 app = FastAPI(
@@ -59,6 +84,34 @@ def validate_collection_name(name: str) -> Optional[str]:
     if not re.match(pattern, name):
         return "集合名仅允许字母、数字、. _ -，且首尾必须是字母或数字"
     return None
+
+
+def validate_file_path(file_path: str) -> Optional[str]:
+    """
+    校验建库文件路径：必须落在白名单目录内、扩展名受支持
+    返回错误信息，None 表示合法。
+    说明：先 realpath 再比较，软链接指向白名单外同样会被拒绝。
+    """
+    if not file_path or not file_path.strip():
+        return "文件路径不能为空"
+
+    abs_path = os.path.realpath(os.path.abspath(os.path.expanduser(file_path.strip())))
+    ext = os.path.splitext(abs_path)[1].lower()
+    if ext not in ALLOWED_DOC_EXTENSIONS:
+        return (
+            f"不支持的文件类型「{ext or '无扩展名'}」，"
+            f"仅支持 {' / '.join(ALLOWED_DOC_EXTENSIONS)}"
+        )
+
+    for allowed_dir in ALLOWED_DOC_DIRS:
+        try:
+            if os.path.commonpath([abs_path, os.path.realpath(allowed_dir)]) == os.path.realpath(allowed_dir):
+                return None
+        except ValueError:
+            # Windows 下跨盘符时 commonpath 抛 ValueError，视为不在该白名单目录内
+            continue
+
+    return f"文件路径不在允许的目录内，可用目录：{'；'.join(ALLOWED_DOC_DIRS)}"
 
 
 # ===================== 统一响应格式 =====================
@@ -151,6 +204,49 @@ def health_check():
     })
 
 
+@app.get("/health/ready", summary="依赖就绪检查（Ollama / 向量库）")
+def readiness_check():
+    """
+    真实探针：/health 只说明进程活着，本接口额外确认外部依赖可用。
+    失败时 HTTP 返回 503，便于容器编排与监控直接判活；响应体仍带业务码。
+    注意：这是全项目唯一不遵循「HTTP 恒 200」约定的接口，原因见 docs/API接口规范.md
+    """
+    checks = {}
+    ollama_ok = True
+
+    try:
+        resp = requests.get(f"{OLLAMA_BASE_URL.rstrip('/')}/api/tags", timeout=3)
+        if resp.status_code == 200:
+            models = resp.json().get("models", [])
+            checks["ollama"] = {"status": "up", "model_count": len(models)}
+        else:
+            ollama_ok = False
+            checks["ollama"] = {"status": "down", "detail": f"HTTP {resp.status_code}"}
+    except Exception as e:
+        ollama_ok = False
+        checks["ollama"] = {"status": "down", "detail": str(e)}
+
+    vector_ok = True
+    try:
+        import chromadb
+        client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+        checks["vector_db"] = {"status": "up", "collection_count": len(client.list_collections())}
+    except Exception as e:
+        vector_ok = False
+        checks["vector_db"] = {"status": "down", "detail": str(e)}
+
+    if ollama_ok and vector_ok:
+        return JSONResponse(status_code=200, content={
+            "code": SUCCESS, "message": "ready", "data": checks
+        })
+
+    code = MODEL_CONNECT_ERROR if not ollama_ok else VECTOR_DB_ERROR
+    message = MODEL_CONNECT_ERROR_MSG if not ollama_ok else VECTOR_DB_ERROR_MSG
+    return JSONResponse(status_code=503, content={
+        "code": code, "message": message, "data": checks
+    })
+
+
 # ===================== 2. 知识库管理接口 =====================
 @app.get("/api/kb/list", summary="获取所有知识库列表")
 def list_knowledge_bases():
@@ -177,6 +273,11 @@ def build_knowledge_base(req: BuildKBRequest):
 
     if not os.path.exists(req.file_path):
         return ApiResponse.error(PARAM_ERROR, "文件不存在，请检查路径")
+
+    # 路径白名单校验：只允许白名单目录内的受支持文件类型
+    path_err = validate_file_path(req.file_path)
+    if path_err:
+        return ApiResponse.error(PARAM_ERROR, f"{PARAM_ERROR_MSG}：{path_err}")
 
     try:
         result = document_service.build_single_kb(
@@ -465,16 +566,25 @@ def agent_chat(req: AgentChatRequest):
 
 
 # ===================== 全局异常处理器 =====================
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    # 连接类异常识别
+def classify_exception(exc: Exception) -> tuple:
+    """
+    异常分类：先按具体异常类型判定，类型无法识别时再用文本特征兜底
+    返回 (code, message)
+    """
+    if isinstance(exc, _CONNECT_EXCEPTIONS):
+        return MODEL_CONNECT_ERROR, MODEL_CONNECT_ERROR_MSG
+
+    # 兜底：第三方 SDK 常把底层连接错误包装成普通 Exception，只能看文本特征
     err_str = str(exc).lower()
     if "connection" in err_str or "refused" in err_str or "ollama" in err_str:
-        code = MODEL_CONNECT_ERROR
-        msg = MODEL_CONNECT_ERROR_MSG
-    else:
-        code = SYSTEM_ERROR
-        msg = f"{SYSTEM_ERROR_MSG}：{str(exc)}"
+        return MODEL_CONNECT_ERROR, MODEL_CONNECT_ERROR_MSG
+
+    return SYSTEM_ERROR, f"{SYSTEM_ERROR_MSG}：{str(exc)}"
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    code, msg = classify_exception(exc)
 
     print(f"[系统异常] {request.method} {request.url.path}：{str(exc)}")
     return JSONResponse(
