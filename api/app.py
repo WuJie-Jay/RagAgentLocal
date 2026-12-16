@@ -1,5 +1,5 @@
 """
-本地化 RAG 智能知识库后端 API 服务 V1.3.0
+本地化 RAG 智能知识库后端 API 服务 V1.4.0
 全量业务接口 + 原生流式输出 + 统一错误码 + 分级异常处理 + 完整会话管理
 """
 import os
@@ -25,7 +25,7 @@ from api.error_codes import *
 app = FastAPI(
     title="企业级智能知识库 Agent API",
     description="本地化部署 · 多路检索 · 二阶段精排 · Agent 工具调用 · 原生流式输出",
-    version="1.3.0"
+    version="1.4.0"
 )
 
 # 跨域配置
@@ -147,7 +147,7 @@ def append_session_history(session_id: str, user_msg: str, assistant_msg: str):
 def health_check():
     return ApiResponse.success(data={
         "status": "online",
-        "version": "1.3.0"
+        "version": "1.4.0"
     })
 
 

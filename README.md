@@ -1,149 +1,207 @@
 # 企业级智能知识库 Agent 系统
 
-基于检索增强生成（RAG）与 ReAct 智能体框架的本地化企业知识库系统，全私有化部署，数据不出域，支持多格式文档解析、多路混合检索、二阶段精排、Agent 工具调用、可视化前端交互，开箱即用。
+基于检索增强生成（RAG）与 ReAct 智能体框架的本地化知识库问答系统。文档解析、向量化、检索、重排序到答案生成全流程在本机完成，数据不出域；支持多格式文档入库、向量与关键词混合检索、二阶段精排、Agent 工具调用及可视化前端。
 
-## ✨ 功能特性
+| 维度 | 说明 |
+|---|---|
+| 定位 | 中小规模内部知识库问答，单机可完整运行 |
+| 技术栈 | FastAPI + Streamlit + LangChain + ChromaDB + Ollama |
+| 模型 | Qwen2.5-7B（生成）、nomic-embed-text（向量）、BGE-Reranker-Base（精排） |
+| 部署方式 | 本地脚本启动 / Docker Compose 容器化启动 |
+| 硬件门槛 | 显存 ≥ 6GB（7B 模型 Q4 量化），内存 ≥ 16GB |
 
-- **全本地化部署**：基于 Ollama 本地大模型，所有数据与计算均在本地完成，保障企业数据安全
-- **多格式文档支持**：支持 Markdown、TXT、PDF、Word DOCX 四种主流文档格式一键入库
-- **高质量检索**：向量语义检索 + BM25 关键词检索 + RRF 融合 + BGE 二阶段精排，Top3 命中率达 100%
-- **Agent 智能体**：自研 ReAct 思考框架，内置知识库问答、计算器、时间、知识库统计、集合查询等可插拔工具
-- **可视化交互**：Streamlit 前端界面，支持知识库管理、流式对话、原文溯源，开箱即用
-- **工程化后端**：FastAPI 标准化接口，统一响应格式，错误码体系，原生 SSE 流式输出
-- **一键启动**：单命令启动前后端服务，无需复杂配置，快速落地
+## 功能特性
 
-## 🛠 技术栈
+- **多格式入库**：Markdown、TXT、PDF、Word DOCX 四类文档，解析、清洗、分块、向量化一条链路完成
+- **混合检索**：向量语义召回与 BM25 关键词召回并行，RRF 融合后进入精排
+- **二阶段精排**：Cross-Encoder 对候选片段逐对打分，精排后取 Top3 送入上下文
+- **可溯源回答**：每条答案附原始片段与来源文档，避免不可核验的生成内容
+- **Agent 工具调用**：ReAct 框架自主判断「直接回答 / 查知识库 / 调工具」，内置 5 个工具
+- **流式输出**：SSE 协议逐字推送，前端打字机效果
+- **配置与环境解耦**：数据目录、模型地址、后端地址均支持环境变量覆盖，同一份代码可在本地与容器中运行
 
-| 层级       | 技术选型                                              |
-| ---------- | ----------------------------------------------------- |
-| 前端展示层 | Streamlit                                             |
-| 接口层     | FastAPI + Uvicorn + SSE 流式协议                      |
-| 业务核心层 | LangChain + 自研 ReAct Agent                          |
-| 数据存储层 | ChromaDB 嵌入式向量库                                 |
-| 模型层     | Ollama + Qwen2.5:7b + nomic-embed-text + BGE-Reranker |
+## 系统架构
 
-## 📁 项目结构
+```mermaid
+flowchart TB
+    subgraph 接入层
+        UI["Streamlit 前端 :8501"]
+        API["FastAPI 接口层 :8001"]
+    end
+
+    subgraph 业务层
+        DOC["文档服务<br/>解析 / 清洗 / 分块 / 入库"]
+        RAG["问答服务<br/>检索 / 拼接 / 生成"]
+        AG["Agent 服务<br/>ReAct 调度 + 5 工具"]
+    end
+
+    subgraph 检索层
+        HYB["混合检索<br/>向量 Top20 + BM25 Top20 → RRF"]
+        RR["精排<br/>BGE-Reranker → Top5"]
+        CA["检索缓存<br/>相同问题 300s 内直接命中"]
+    end
+
+    subgraph 数据与模型层
+        DB[("Chroma 向量库<br/>data/chroma_db")]
+        BM["BM25 索引<br/>内存构建"]
+        LLM["Ollama 推理<br/>Qwen2.5-7B"]
+        EMB["向量模型<br/>nomic-embed-text"]
+    end
+
+    UI --> API
+    API --> DOC
+    API --> RAG
+    API --> AG
+    DOC --> EMB
+    DOC --> DB
+    RAG --> CA --> HYB
+    AG --> HYB
+    HYB --> DB
+    HYB --> BM
+    HYB --> RR
+    RR --> RAG
+    RAG --> LLM
+    AG --> LLM
+```
+
+检索链路的关键取舍：单路向量召回对专有名词、参数数值不敏感，BM25 补上关键词精确匹配；两路各取 Top20 后用 RRF 融合，避免不同分数量纲直接相加；融合结果再由 Cross-Encoder 精排，只保留 Top5 进入上下文，最终取 Top3 作为答案依据。
+
+## 技术栈
+
+| 层级 | 选型 |
+|---|---|
+| 前端展示 | Streamlit |
+| 接口层 | FastAPI + Uvicorn + SSE |
+| 业务核心 | LangChain + 自研 ReAct Agent |
+| 检索 | ChromaDB（向量）+ rank-bm25（关键词）+ BGE-Reranker（精排） |
+| 模型服务 | Ollama（本地推理） |
+| 部署 | Docker Compose（应用服务容器化，推理仍走宿主机） |
+
+## 项目结构
 
 ```
 RagAgentLocal/
-├── app/                    # 前端界面层
-│   └── streamlit_app.py    # Streamlit 可视化前端
-├── api/                    # 后端接口层
-│   ├── app.py              # FastAPI 主入口
-│   └── error_codes.py      # 统一错误码定义
-├── core/                   # 业务服务层
-│   ├── rag_service.py      # RAG 问答服务
-│   ├── agent_service.py    # Agent 智能体服务
-│   └── document_service.py # 文档处理服务
-├── utils/                  # 工具能力层
-│   ├── rag_base.py         # RAG 底层原子能力
-│   ├── document_loader.py  # 多格式文档解析
-│   ├── text_cleaner.py     # 文本清洗流水线
-│   └── text_splitter.py    # 语义分块器
-├── config/                 # 配置层
-│   ├── settings.py         # 全局配置
-│   └── prompts.py          # 提示词模板
-├── data/                   # 数据目录
-│   ├── chroma_db/          # 向量库持久化
-│   └── uploads/            # 上传文档目录
-├── start.py                # 一键启动脚本
-├── requirements.txt        # 依赖清单
-└── README.md               # 项目说明
+├── app/
+│   └── streamlit_app.py      # 前端界面：知识库管理、对话、溯源
+├── api/
+│   ├── app.py                # FastAPI 入口与全部路由
+│   └── error_codes.py        # 统一错误码
+├── core/
+│   ├── rag_service.py        # 问答服务
+│   ├── agent_service.py      # Agent 服务与 5 个工具
+│   └── document_service.py   # 文档处理服务
+├── utils/
+│   ├── rag_base.py           # 检索与生成原子能力（含缓存、RRF、精排）
+│   ├── document_loader.py    # 多格式文档解析
+│   ├── text_cleaner.py       # 文本清洗
+│   └── text_splitter.py      # 分块
+├── config/
+│   ├── settings.py           # 全局配置（支持环境变量覆盖）
+│   └── prompts.py            # 提示词模板
+├── data/                     # 运行时数据（不纳入版本管理）
+│   ├── chroma_db/            # 向量库持久化目录
+│   └── uploads/              # 上传文档
+├── docs/                     # 工程文档，见 docs/README.md
+├── Dockerfile                # 应用镜像（CPU 版 torch，不含模型）
+├── docker-compose.yml        # 前后端双服务编排
+├── .env.example              # 环境变量模板
+├── LICENSE
+├── start.py                  # 本地一键启动
+├── requirements.txt
+└── CHANGELOG.md
 ```
 
+## 快速开始
 
+### 方式一：本地启动
 
-## 🚀 快速开始
-
-### 1. 环境要求
-
-- Python 3.10 ~ 3.12
-- Windows / Linux / macOS
-- 显存 ≥ 6GB（运行 7B 模型）
-- 已安装 Ollama 服务
-
-### 2. 安装依赖
+前置：Python 3.10–3.12、本机已安装并启动 Ollama。
 
 ```bash
-# 进入项目根目录
-cd RagAgentLocal
-
-# 安装依赖
 pip install -r requirements.txt
-```
-
-### 3. 准备大模型环境
-
-```
-# 启动 Ollama 服务
-# 拉取大模型与嵌入模型
 ollama pull qwen2.5:7b
 ollama pull nomic-embed-text
-```
-
-### 4. 一键启动（本地方式）
-
-```
 python start.py
 ```
 
-脚本会自动启动后端 API 服务与前端界面：
+启动后：前端 http://localhost:8501 ，接口文档 http://localhost:8001/docs 。
 
-- 后端接口地址：[http://localhost:8001](http://localhost:8001/)
-- 后端接口文档：http://localhost:8001/docs
-- 前端界面地址：[http://localhost:8501](http://localhost:8501/)
+### 方式二：Docker Compose
 
-### 5. Docker 部署（方式二）
-
-前置条件：Docker Desktop 已启动、宿主机已装 Ollama 并拉好模型（推理仍由宿主机承担，容器只跑应用服务）。
+前置：Docker Desktop 已启动，宿主机 Ollama 已拉好模型（推理仍在宿主机执行，容器只跑应用服务）。
 
 ```bash
-# 首次：国内网络先拉基础镜像并打标签
+# 国内网络直连 Docker Hub 常超时，可先用镜像源拉取基础镜像并打本地标签
 docker pull docker.m.daocloud.io/library/python:3.10-slim
 docker tag docker.m.daocloud.io/library/python:3.10-slim python:3.10-slim
 
-# 构建并启动
 docker compose up -d --build
 ```
 
-启动后同样访问 http://localhost:8501 与 http://localhost:8001/docs。向量库数据通过 `./data` 挂载持久化，`docker compose down` 不会丢数据。
+向量库通过 `./data` 挂载持久化，`docker compose down` 不会丢数据。配置项、运维命令与故障排查见 [docs/Docker部署指南.md](docs/Docker部署指南.md)。
 
-完整说明（配置项、运维命令、故障排查）见 [docs/Docker部署指南.md](docs/Docker部署指南.md)。
+### 环境变量
 
-## 📖 使用说明
+复制 `.env.example` 后按需修改，不设置则使用默认值（本地开发默认值无需任何配置即可运行）。
 
-### 知识库管理
+| 变量 | 默认值 | 作用 |
+|---|---|---|
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | 推理服务地址，容器内改为 `http://host.docker.internal:11434` |
+| `API_BASE` | `http://localhost:8001` | 前端访问后端地址，容器内改为服务名 |
+| `DATA_DIR` | `./data` | 数据根目录 |
+| `CHROMA_PERSIST_DIR` | `./data/chroma_db` | 向量库持久化目录 |
+| `UPLOAD_DIR` | `./data/uploads` | 上传文档目录 |
 
-1. 在侧边栏「构建知识库」中填入文档本地路径与知识库名称
-2. 点击「开始构建」，系统自动完成解析、清洗、分块、向量化全流程
-3. 构建成功后列表自动刷新，可在下拉框切换不同知识库
-4. 支持查看统计信息、删除知识库等管理操作
+## 效果数据
 
-### 智能对话
+基于 10 道固定测试题的对比结果（同一分块、同一提示词、同一模型，仅改变检索链路）：
 
-- 固定 Agent 智能体模式，可自主判断是否调用知识库、计算器等工具
-- 支持逐字流式打字效果，交互体验流畅
-- 自动维护会话历史，支持多轮指代问答
+| 指标 | 纯向量检索 | 混合检索 + 精排 |
+|---|---|---|
+| Top3 命中率 | 60% | 100% |
+| 目标段落平均排名 | 第 4.2 名 | 第 1.8 名 |
+| 召回率 | 85% | 98% |
 
-### 原文溯源
+工程侧实测（6GB 显存 / Qwen2.5-7B Q4）：
 
-每条回答下方可展开「查看参考资料」，展示对应原文片段与来源信息，答案可追溯、可验证，降低幻觉风险。
+| 项目 | 实测值 |
+|---|---|
+| 单文档建库（9 个分块） | 9.4s |
+| 单轮问答（含二阶段精排） | 25.2s，检索与生成合计 |
+| Agent 工具调用 | 11.9s |
+| 生成阶段解码速度 | 31.7 tok/s |
+| 容器镜像体积 | 3.38GB |
+| 容器内二次启动（无重建） | 数秒 |
 
-## 📊 效果说明
+## 已知限制
 
-基于标准技术文档测试集的量化结果：
+1. **显存临界**：6GB 显卡跑 7B Q4 时约 19% 的计算层会溢出到 CPU，解码速度约 31 tok/s；降低 `LLM_NUM_CTX` 或换更小模型可缓解。
+2. **并发能力有限**：单机推理的吞吐由显存带宽决定，多请求并发只能分摊延迟，不能提升总吞吐；高并发场景需换 vLLM 等专用推理服务。
+3. **会话为内存态**：服务重启后会话历史清空，知识库数据不受影响。
+4. **扫描版 PDF 不支持**：仅支持文本层 PDF，图片型 PDF 需先做 OCR。
+5. **无鉴权体系**：当前面向内网或单机使用，未内置用户认证与权限隔离。
+6. **删库残留**：删除知识库后元数据即时移除，但 Chroma 会在 `data/chroma_db` 下遗留 segment 目录，需手动清理；不影响功能，涉及磁盘占用与数据留痕。
 
-| 指标             | 纯向量检索 | 混合检索 + 精排 |
-| :--------------- | :--------- | :-------------- |
-| Top3 命中率      | 60%        | 100%            |
-| 目标段落平均排名 | 第4.2名    | 第1.8名         |
-| 召回率           | 85%        | 98%             |
+## 路线图
 
-## ⚠️ 注意事项
+- [ ] 会话历史持久化（SQLite / PostgreSQL）
+- [ ] 检索评测脚本化：测试集入库，指标一键复现
+- [ ] 向量库平滑替换（Milvus / Qdrant），业务层无需改动
+- [ ] 推理后端可切换：兼容 OpenAI 协议，支持指向 vLLM 服务
+- [ ] 删除知识库时同步清理 Chroma segment 目录
 
-1. **模型性能**：回答速度取决于本地硬件性能，6GB 显存环境下 7B 模型单轮回答约 5-10 秒
-2. **文档格式**：当前仅支持文本版 PDF，扫描版图片 PDF 需先进行 OCR 识别
-3. **数据持久化**：向量库数据默认保存在 `data/chroma_db` 目录，删除该目录将清空所有知识库
-4. **会话存储**：当前为内存版会话管理，服务重启后会话历史会清空
-5. **生产建议**：MVP 版本适用于中小规模内部场景，高并发生产环境建议升级向量库与模型部署方案
+## 文档
 
+| 文档 | 内容 |
+|---|---|
+| [docs/README.md](docs/README.md) | 文档索引与阅读顺序 |
+| [需求说明书](docs/需求说明书.md) | 功能拆分与验收标准 |
+| [技术架构文档](docs/技术架构文档.md) | 分层架构、数据模型、核心时序 |
+| [API接口规范](docs/API接口规范.md) | 接口清单与响应约定 |
+| [效果评估报告](docs/效果评估报告.md) | 测试集与检索侧对比数据 |
+| [Docker部署指南](docs/Docker部署指南.md) | 容器化部署与故障排查 |
+| [验收清单](docs/验收清单.md) | 逐条可执行的验收命令 |
+
+## 许可
+
+MIT License，见 [LICENSE](LICENSE)。

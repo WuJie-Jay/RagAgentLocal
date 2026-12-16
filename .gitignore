@@ -27,6 +27,9 @@ Thumbs.db
 *.log
 logs/
 
+# 本地环境变量（.env.example 需保留）
+.env
+
 # 虚拟环境
 venv/
 env/
