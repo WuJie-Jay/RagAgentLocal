@@ -387,6 +387,98 @@ class TestAgent:
         ).json()
         assert body["code"] == SYSTEM_ERROR
 
+    def test_agent_stream_emits_status_contexts_and_deltas(self, monkeypatch):
+        """流式帧顺序：status → contexts → delta × N → done"""
+
+        def _events(self, user_input):
+            yield {"type": "status", "data": "正在检索知识库"}
+            yield {"type": "contexts", "data": [{"content": "片段", "metadata": {"source": "a.md"}}]}
+            yield {"type": "delta", "data": "你"}
+            yield {"type": "delta", "data": "好"}
+
+        monkeypatch.setattr(api_app.AgentService, "chat_stream_events", _events)
+
+        with client.stream(
+            "POST",
+            "/api/agent/chat/stream",
+            json={"session_id": "a3", "question": "问题", "collection_name": "kb1"},
+        ) as resp:
+            lines = [line for line in resp.iter_lines() if line]
+
+        payloads = [json.loads(line[len("data: "):]) for line in lines]
+        assert payloads[0] == {"status": "正在检索知识库"}
+        assert payloads[1]["contexts"][0]["content"] == "片段"
+        assert payloads[2] == {"content": "你"}
+        assert payloads[3] == {"content": "好"}
+        assert payloads[-1]["done"] is True
+
+    def test_agent_stream_writes_session_history(self, monkeypatch):
+        def _events(self, user_input):
+            yield {"type": "delta", "data": "答案"}
+
+        monkeypatch.setattr(api_app.AgentService, "chat_stream_events", _events)
+
+        with client.stream(
+            "POST",
+            "/api/agent/chat/stream",
+            json={"session_id": "a4", "question": "问题", "collection_name": "kb1"},
+        ) as resp:
+            list(resp.iter_lines())
+
+        history = api_app.agent_session_store["a4"]["history"]
+        assert history[-2]["content"] == "问题"
+        assert history[-1]["content"] == "答案"
+
+    def test_agent_stream_reports_error_frame(self, monkeypatch):
+        def _boom(self, user_input):
+            raise RuntimeError("模型未启动")
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(api_app.AgentService, "chat_stream_events", _boom)
+
+        with client.stream(
+            "POST",
+            "/api/agent/chat/stream",
+            json={"session_id": "a5", "question": "问题", "collection_name": "kb1"},
+        ) as resp:
+            lines = [line for line in resp.iter_lines() if line]
+
+        payloads = [json.loads(line[len("data: "):]) for line in lines]
+        assert "error" in payloads[-1]
+
+
+class TestAgentDecisionParse:
+    """决策解析是流式 Agent 的唯一格式风险点，单独覆盖"""
+
+    @staticmethod
+    def _parse(text):
+        from core.agent_service import AgentService
+
+        return AgentService._parse_decision(text)
+
+    def test_parse_tool_call(self):
+        result = self._parse('Action: calculator\nAction Input: {"expression": "23 * 17"}')
+        assert result["type"] == "action"
+        assert result["tool_name"] == "calculator"
+        assert result["params"]["expression"] == "23 * 17"
+
+    def test_parse_single_quote_params(self):
+        result = self._parse("Action: calculator\nAction Input: {'expression': '1 + 1'}")
+        assert result["type"] == "action"
+        assert result["params"]["expression"] == "1 + 1"
+
+    def test_no_tool(self):
+        assert self._parse("NO_TOOL")["type"] == "no_tool"
+
+    def test_garbled_output_falls_back_to_no_tool(self):
+        assert self._parse("我觉得这个问题应该直接回答")["type"] == "no_tool"
+
+    def test_fabricated_observation_is_truncated(self):
+        text = 'Action: calculator\nAction Input: {"expression": "1+1"}\nObservation: 结果为 3'
+        result = self._parse(text)
+        assert result["type"] == "action"
+        assert result["params"]["expression"] == "1+1"
+
 
 # ===================== 5. 异常分类 =====================
 class TestExceptionClassify:

@@ -14,11 +14,33 @@ from utils.rag_base import get_llm, get_chroma_client
 from config.settings import (
     LLM_MODEL,
     LLM_TEMPERATURE,
+    LLM_NUM_CTX,
+    LLM_NUM_THREAD,
     OLLAMA_BASE_URL,
     CHROMA_PERSIST_DIR,
     AGENT_DEFAULT_MAX_STEPS,
     AGENT_FORMAT_RETRY_TIMES
 )
+
+_decision_llm = None
+
+
+def get_decision_llm():
+    """
+    决策专用小模型实例：只用来输出「Action + 参数」或 NO_TOOL
+    单独限制 num_predict，避免 7B 在决策时输出长篇内心戏把首字拖到 20 秒
+    """
+    global _decision_llm
+    if _decision_llm is None:
+        _decision_llm = OllamaLLM(
+            model=LLM_MODEL,
+            base_url=OLLAMA_BASE_URL,
+            temperature=0.0,
+            num_predict=64,
+            num_ctx=LLM_NUM_CTX,
+            num_thread=LLM_NUM_THREAD
+        )
+    return _decision_llm
 
 
 class AgentService:
@@ -246,10 +268,212 @@ Final Answer: 256 乘以 12 的结果是 3072。
 
         return "已达到最大思考步数，无法完成当前任务，请简化问题后重试"
 
+    # ===================== 流式链路（决策 → 工具 → 逐 token 作答） =====================
+    _TOOL_LABELS = {
+        "knowledge_base_qa": "正在检索知识库",
+        "calculator": "正在计算",
+        "get_current_time": "正在读取系统时间",
+        "get_kb_stats": "正在统计知识库",
+        "list_collections": "正在读取知识库列表",
+    }
+
+    # 追问常见指代词：命中即视为「话题延续」，强制先查一次知识库
+    _FOLLOWUP_MARKERS = ("它", "这个", "那个", "上面", "上述", "刚才", "前面", "该文档", "该知识库")
+
+    def _looks_like_followup(self, user_input: str) -> bool:
+        if not self.chat_history:
+            return False
+        question = user_input.strip()
+        if len(question) > 24:
+            return False
+        return any(marker in question for marker in self._FOLLOWUP_MARKERS)
+
+    def _build_decision_prompt(self, user_input: str, observations: list) -> str:
+        """决策提示词：只负责判断「要不要调工具、调哪个」，不负责作答，输出很短"""
+        tool_descs = "\n".join([f"- {t.name}: {t.description}" for t in self.tools])
+
+        history_block = ""
+        if self.chat_history:
+            recent = self.chat_history[-4:]
+            lines = [f"{m['role']}: {m['content'][:200]}" for m in recent]
+            history_block = "【对话历史】\n" + "\n".join(lines) + "\n\n"
+
+        obs_block = ""
+        if observations:
+            done = "\n".join([f"- 已调用 {name}" for name, _ in observations])
+            obs_block = f"【本轮已完成的工具调用】\n{done}\n\n"
+
+        return f"""你是一个工具调度器，只判断是否需要调用工具，不负责回答用户。
+{tool_descs}
+
+{history_block}{obs_block}【用户问题】{user_input}
+
+【输出规则】只输出下面两种之一，不要输出任何解释、不要输出 Observation：
+1. 需要调用工具时：
+Action: 工具名
+Action Input: {{"参数名": "参数值"}}
+2. 已有足够信息（或问题本身不需要工具）时：
+NO_TOOL
+
+【判断原则】
+- 知识库相关的专业问题、文档内容、技术参数、项目信息，一律调用 knowledge_base_qa
+- 如果【对话历史】里上一轮是在回答知识库内容，本轮追问（如「它」「这个」「还有呢」）也必须调用 knowledge_base_qa
+- 数学计算调用 calculator；询问当前时间调用 get_current_time；询问知识库统计或列表调用 get_kb_stats / list_collections
+- 只有明确的闲聊、问候、或与知识库无关的通识问题才输出 NO_TOOL
+- 拿不准时优先调用 knowledge_base_qa：多查一次只是慢几秒，不查导致答错更严重
+- 如果【本轮已完成的工具调用】里已经包含所需信息，输出 NO_TOOL
+"""
+
+    def _build_answer_prompt(self, user_input: str, observations: list) -> str:
+        """作答提示词：拿到工具结果后，只输出给用户看的最终答案"""
+        history_block = ""
+        if self.chat_history:
+            recent = self.chat_history[-6:]
+            lines = [f"{m['role']}: {m['content'][:300]}" for m in recent]
+            history_block = "【对话历史】\n" + "\n".join(lines) + "\n\n"
+
+        if observations:
+            obs_text = "\n\n".join(
+                [f"【工具结果：{name}】\n{content}" for name, content in observations]
+            )
+            rules = (
+                "1. 只能依据上面的【工具结果】作答，不要用你自己的知识补充；\n"
+                "2. 工具结果里没有的信息，明确说「参考资料中未提及相关内容」，不要编造；\n"
+                "3. 需要计算或时间时直接引用工具给的结果。"
+            )
+        else:
+            obs_text = "（本轮未调用工具）"
+            rules = "这是常识或闲聊类问题，用简洁的中文直接作答，不要编造事实性细节。"
+
+        return f"""你是一个严谨的助手。请只输出给用户的最终答案，不要输出 Thought、Action、Observation 等任何过程标签。
+{history_block}【用户问题】{user_input}
+
+【工具结果】
+{obs_text}
+
+【作答要求】
+{rules}
+"""
+
+    @staticmethod
+    def _parse_decision(response: str) -> dict:
+        """解析决策输出：工具调用 / 无需工具"""
+        obs_index = response.find("Observation:")
+        if obs_index != -1:
+            response = response[:obs_index]
+
+        action_match = re.search(r"Action:\s*(\w+)", response)
+        input_match = re.search(r"Action Input:\s*(\{[\s\S]*?\})", response)
+
+        if action_match and input_match:
+            raw_params = input_match.group(1).strip()
+            params = None
+            for candidate in (
+                raw_params,
+                raw_params.replace("'", '"'),
+                re.sub(r'(\w+)(?=\s*:)', r'"\1"', raw_params.replace("'", '"')),
+            ):
+                try:
+                    params = json.loads(candidate)
+                    break
+                except json.JSONDecodeError:
+                    continue
+            if params is None:
+                return {"type": "no_tool"}
+            return {"type": "action", "tool_name": action_match.group(1).strip(), "params": params}
+
+        # 模型跑偏时按「不调工具、直接作答」处理，避免格式错误陷入重试
+        return {"type": "no_tool"}
+
+    def _run_tool(self, tool_name: str, params: dict) -> str:
+        if tool_name not in self.tool_map:
+            return f"错误：不存在工具「{tool_name}」，请从可用工具中选择"
+        try:
+            return self.tool_map[tool_name].invoke(params)
+        except Exception as e:
+            return f"工具执行失败：{str(e)}"
+
+    def chat_stream_events(self, user_input: str):
+        """
+        流式 Agent 对话：先做一次轻量决策，执行工具，再用原生流式生成最终答案
+        :yield: {"type": "status", "data": "正在检索知识库"}  工具执行进度
+                {"type": "contexts", "data": [...]}          知识库检索片段（溯源用）
+                {"type": "delta", "data": "文本"}            最终答案的增量 token
+        说明：决策阶段必须用非流式调用拿完整输出才能解析 Action；
+              只有最终作答走流式，因此首字延迟 = 决策 + 工具 + 预填充。
+        """
+        global _current_collection, _current_chat_history, _collected_contexts
+        _current_collection = self.collection_name
+        _current_chat_history = self.chat_history
+        _collected_contexts = []
+
+        observations = []
+        called = set()
+        step = 0
+
+        # 追问兜底：带指代词且话题延续上一轮时，直接先查一次知识库，
+        # 不把「是否要查」完全交给 7B 判断（实测会漏检，进而在没有资料的情况下瞎答）
+        if self._looks_like_followup(user_input):
+            signature = f"knowledge_base_qa:{user_input}"
+            called.add(signature)
+            yield {"type": "status", "data": self._TOOL_LABELS["knowledge_base_qa"]}
+            observation = self._run_tool("knowledge_base_qa", {"question": user_input})
+            observations.append(("knowledge_base_qa", observation))
+            if _collected_contexts:
+                yield {"type": "contexts", "data": list(_collected_contexts)}
+            step += 1
+
+        while step < self.max_steps:
+            step += 1
+            decision_prompt = self._build_decision_prompt(user_input, observations)
+            decision = self._parse_decision(get_decision_llm().invoke(decision_prompt))
+            if decision["type"] != "action":
+                break
+
+            tool_name = decision["tool_name"]
+            params = decision["params"]
+
+            # 同一工具不重复调用，避免死循环白烧时间
+            signature = f"{tool_name}:{json.dumps(params, ensure_ascii=False, sort_keys=True)}"
+            if signature in called:
+                break
+            called.add(signature)
+
+            yield {"type": "status", "data": self._TOOL_LABELS.get(tool_name, f"正在调用 {tool_name}")}
+            observation = self._run_tool(tool_name, params)
+            observations.append((tool_name, observation))
+
+            # 工具内部检索到的片段在这里回传，前端可先渲染参考资料
+            if _collected_contexts:
+                yield {"type": "contexts", "data": list(_collected_contexts)}
+
+        prompt = self._build_answer_prompt(user_input, observations)
+        for chunk in self.llm.stream(prompt):
+            if chunk:
+                yield {"type": "delta", "data": chunk}
+
 
 # ===================== 全局上下文透传（工具层使用） =====================
 _current_collection = "default"
 _current_chat_history = []
+_collected_contexts = []
+
+
+def _reset_collected_contexts():
+    """每次问答开始前清空，避免上一轮的片段混进本轮溯源"""
+    global _collected_contexts
+    _collected_contexts = []
+
+
+def _collect_contexts(contexts: list):
+    """把工具检索到的片段累积起来，按「来源 + 内容」去重"""
+    global _collected_contexts
+    seen = {(c.get("metadata", {}).get("source", ""), c.get("content", "")) for c in _collected_contexts}
+    for ctx in contexts:
+        key = (ctx.get("metadata", {}).get("source", ""), ctx.get("content", ""))
+        if key not in seen:
+            seen.add(key)
+            _collected_contexts.append(ctx)
 
 
 # ===================== 工具定义（精细化描述） =====================
@@ -290,14 +514,18 @@ def knowledge_base_qa(question: str) -> str:
     """
     print(f"\n[工具调试] 知识库查询：{question}")
     try:
-        answer = RagService.chat(
+        result = RagService.chat(
             query=question,
             collection_name=_current_collection,
             mode="ensemble",
             enable_rerank=True,
             enable_rewrite=True,
-            history=_current_chat_history
+            history=_current_chat_history,
+            return_context=True
         )
+        answer = result["answer"]
+        # 收集本次检索片段，供流式接口回传给前端做溯源
+        _collect_contexts(result.get("contexts") or [])
         if not answer or "未提及相关内容" in answer:
             return "【知识库无结果】参考资料中未提及相关内容"
         return f"【知识库查询成功】{answer}"

@@ -21,7 +21,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.rag_service import RagService
 from core.document_service import document_service
-from core.agent_service import run_react_agent
+from core.agent_service import AgentService, run_react_agent
 from api.error_codes import *
 from config.settings import (
     ALLOWED_DOC_DIRS,
@@ -657,6 +657,61 @@ def agent_chat(req: AgentChatRequest):
         })
     except Exception as e:
         return ApiResponse.error(SYSTEM_ERROR, f"Agent执行失败：{str(e)}")
+
+
+@app.post("/api/agent/chat/stream", summary="Agent 流式对话（SSE，工具调用后逐 token 输出）")
+def agent_chat_stream(req: AgentChatRequest):
+    """
+    帧格式：
+      data: {"status": "正在检索知识库"}        工具执行进度（可能出现多次）
+      data: {"contexts": [...]}                 知识库检索片段，供前端溯源
+      data: {"content": "..."} × N              最终答案增量 token
+      data: {"done": true, "round": 1}          结束
+    说明：决策阶段用非流式调用（要解析 Action），只有最终作答走流式。
+    """
+    collection = req.collection_name or "default"
+
+    def generate():
+        answer_parts: List[str] = []
+        contexts: List[dict] = []
+        try:
+            history = _get_session(agent_session_store, req.session_id)["history"]
+
+            agent = AgentService(collection_name=collection, chat_history=history)
+            agent.max_steps = req.max_steps
+
+            for event in agent.chat_stream_events(req.question):
+                event_type = event["type"]
+                if event_type == "status":
+                    yield f"data: {json.dumps({'status': event['data']}, ensure_ascii=False)}\n\n"
+                elif event_type == "contexts":
+                    contexts = event["data"]
+                    yield f"data: {json.dumps({'contexts': contexts}, ensure_ascii=False)}\n\n"
+                elif event_type == "delta" and event["data"]:
+                    answer_parts.append(event["data"])
+                    yield f"data: {json.dumps({'content': event['data']}, ensure_ascii=False)}\n\n"
+
+            final_answer = "".join(answer_parts).strip()
+            if not final_answer:
+                final_answer = "抱歉，本次没有生成有效答案，请换一种提问方式"
+                yield f"data: {json.dumps({'content': final_answer}, ensure_ascii=False)}\n\n"
+
+            # 流式正常结束后才写入会话历史，中途断开不污染上下文
+            sess = _get_session(agent_session_store, req.session_id)
+            sess["history"].append({"role": "user", "content": req.question})
+            sess["history"].append({"role": "assistant", "content": final_answer})
+            sess["history"] = sess["history"][-6:]
+            sess["update_time"] = time.time()
+
+            yield f"data: {json.dumps({'done': True, 'round': len(sess['history']) // 2}, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
 
 
 # ===================== 全局异常处理器 =====================
