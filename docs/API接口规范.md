@@ -3,9 +3,9 @@
 | 项目 | 内容 |
 |---|---|
 | 文档版本 | v1.5.0 |
-| 对应实现 | `api/app.py`（18 个路由） |
+| 对应实现 | `api/app.py`（19 个路由） |
 | 更新日期 | 2026-12-16 |
-| 接口总数 | 18 |
+| 接口总数 | 19 |
 
 ## 1. 通用约定
 
@@ -65,6 +65,7 @@
 | 会话 | POST | `/api/session/clear` | 清空会话历史（保留 ID） |
 | 会话 | DELETE | `/api/session/delete` | 删除会话 |
 | Agent | POST | `/api/agent/chat` | ReAct Agent 对话（支持工具调用） |
+| Agent | POST | `/api/agent/chat/stream` | Agent 对话（SSE 流式，含工具调用过程与参考资料） |
 
 注意：会话类接口的 `session_id` 通过 **Query 参数** 传递（`?session_id=xxx`），不放在请求体中。
 
@@ -227,7 +228,7 @@ Ollama 探测超时设为 3 秒，不引入额外依赖。
 }
 ```
 
-`contexts` 的条数等于 `top_k`（资料不足时可能更少）。该接口在返回前会做一次答案相关性自检，是三条问答路径中唯一带幻觉兜底的；前端流式模式用的 `/api/chat/stream` 不做此检查。
+`contexts` 的条数等于 `top_k`（资料不足时可能更少）。该接口在返回前会做一次答案相关性自检，是三条问答路径中唯一带幻觉兜底的；流式路径（`/api/chat/stream` 与 `/api/agent/chat/stream`）都不做此检查。
 
 ### POST /api/chat/stream
 
@@ -246,7 +247,7 @@ data: {"type":"done"}
 - 异常时推 `data: {"error": "..."}` 后结束；
 - **流式路径不做答案相关性自检**（幻觉兜底只在 `/api/chat/qa` 生效），以免在流式输出后无法撤回。
 
-前端「流式问答」模式即消费该接口，边收边渲染。
+前端 Agent 模式消费该接口；`/api/chat/stream` 保留为纯检索问答的开放能力，不经过 Agent 决策。
 
 ## 5. 会话
 
@@ -329,9 +330,32 @@ data: {"type":"done"}
 
 注意：Agent 接口使用独立于 `session/*` 的另一套会话存储，同一 `session_id` 在两处的历史互不相通。
 
+### POST /api/agent/chat/stream
+
+参数与 `/api/agent/chat` 相同，响应为 `text/event-stream`。与同步 Agent 接口的区别是：把「决策 → 执行工具 → 组织答案」拆成三段，最后一段用流式生成，因此既有工具调用能力，也能边生成边推送正文。
+
+```
+data: {"status":"正在检索知识库"}
+data: {"contexts":[{"content":"…","metadata":{"source":"…","file_type":".md"}}]}
+data: {"content":"这个"}
+data: {"content":"项目"}
+data: {"done":true,"round":2}
+```
+
+- `status`：决策完成后先告知前端当前在做什么，避免首字等待期间界面空白；
+- `contexts`：工具实际检索到的片段，按来源与内容去重后回传，前端据此渲染「查看参考资料」。这是与同步 Agent 接口的主要差别之一——Agent 模式同样保留溯源能力；
+- `content`：逐 token 增量正文；
+- `done`：携带本轮轮次，前端据此收尾；
+- 异常时推 `data: {"error": "..."}` 后结束；
+- 会话历史在**流式正常结束后**才写入，中途断开不会污染上下文，保留最近 6 条。
+
+决策阶段用独立的小输出模型实例（`num_predict=64`、`temperature=0`），只产出 `tool:params` 或 `no_tool` 的短决策；只有最终作答走流式生成。把整段 ReAct 循环都流式化不可行：循环需要完整解析 `Thought/Action/Action Input` 才能判断下一步，中途吐字没有意义。
+
+实测（预热后、知识库类问题）：首字 9.76–10.29 秒、整轮 9.93–11.50 秒；计算类问题 1.68 秒；寒暄类 0.46 秒。比纯流式问答多一次决策调用（0.75–1.10 秒）。
+
 ## 7. 前端实际调用情况
 
-前端只使用 18 个接口中的 7 个，其余接口属于开放能力，供外部集成或后续接入：
+前端只使用 19 个接口中的 6 个，其余接口属于开放能力，供外部集成或后续接入：
 
 | 前端功能 | 调用接口 |
 |---|---|
@@ -340,10 +364,11 @@ data: {"type":"done"}
 | 删除知识库 | `POST /api/kb/delete` |
 | 构建知识库（服务器路径） | `POST /api/kb/build` |
 | 构建知识库（上传文件） | `POST /api/kb/upload` |
-| 对话主链路（流式模式，默认） | `POST /api/chat/stream` |
-| 对话主链路（Agent 模式） | `POST /api/agent/chat` |
+| 对话主链路 | `POST /api/agent/chat/stream` |
 
-侧栏「回答模式」切换两种对话链路：流式模式用 SSE 边收边渲染，并直接从首帧拿到参考资料；Agent 模式展示工具调用过程，但**不再附带参考资料**——早期版本为取参考资料额外调了一次 `/api/chat/qa`，等于每次提问跑两遍完整 RAG，已移除以换取响应速度。
+前端只有一条对话链路：Agent 流式。用户提问后统一交给 Agent 决策（是否需要查知识库、是否需要调计算器/时间等工具），最终作答走流式渲染，工具检索到的片段回传用于展示参考资料。早期版本在侧栏提供「流式问答 / Agent 工具调用」两个模式，需要用户自己判断问题该走哪条链路，且 Agent 模式不带溯源；合并后不再有此选择成本，也不会出现「同一问题在两种模式下答案不一致」。
+
+**操作互斥**：建库、上传、删除这类会改动知识库的操作，前端在发起时先把状态置为进行中并刷新界面，相关按钮与下拉框随即进入禁用态，请求返回后再统一解除。因此重复点击不会产生第二个请求——早期实现是点击即发请求，第二次点击时目标集合可能已被第一次删掉，后端返回错误并弹红框。
 
 ## 8. 调用示例
 
@@ -374,6 +399,11 @@ curl -X POST http://127.0.0.1:8001/api/chat/qa \
 curl -X POST http://127.0.0.1:8001/api/agent/chat \
   -H "Content-Type: application/json" \
   -d '{"session_id":"s1","question":"现在几点？","collection_name":"demo_kb"}'
+
+# Agent 流式
+curl -N -X POST http://127.0.0.1:8001/api/agent/chat/stream \
+  -H "Content-Type: application/json" \
+  -d '{"session_id":"s1","question":"支持哪些文档格式？","collection_name":"demo_kb","max_steps":5}'
 ```
 
 ## 9. 兼容性约定

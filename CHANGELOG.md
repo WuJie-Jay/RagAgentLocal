@@ -10,17 +10,21 @@
 - 新增 `POST /api/kb/cleanup`：扫描 `data/chroma_db` 下无集合引用的 segment 目录并回收，用于清理历史残留
 - 新增 `utils/chroma_maintenance.py`：segment id 查询、孤儿目录扫描、Chroma 共享句柄释放、带退避重试的目录删除
 - 新增 `GET /health/ready`：探测 Ollama 的 `/api/tags` 与 Chroma 持久化目录，未就绪返回 HTTP 503 并带业务码 `50001` / `50002`
-- 新增 `tests/`：55 个 pytest 用例，覆盖文本清洗与分块、RRF 融合与检索缓存、接口主链契约（含上传、删库、清理、流式）、磁盘维护；涉及向量库 / Ollama / Agent 的用例统一打桩，不联网、不加载模型
+- 新增 `tests/`：63 个 pytest 用例，覆盖文本清洗与分块、RRF 融合与检索缓存、接口主链契约（含上传、删库、清理、流式）、Agent 决策解析、磁盘维护；涉及向量库 / Ollama / Agent 的用例统一打桩，不联网、不加载模型
 - 新增 `pytest.ini`（`testpaths` / `pythonpath`）、`requirements-dev.txt`、`.github/workflows/tests.yml`：CI 只跑不依赖模型权重的预处理链路用例
 - 新增 `requirements.lock.txt`：由实测环境 `pip freeze` 生成的 153 个包精确组合，剔除测试专用包
 - 新增配置项 `ALLOWED_DOC_DIRS`、`ALLOWED_DOC_EXTENSIONS`、`MAX_UPLOAD_MB`、`RERANK_MAX_LENGTH`、`WARMUP_ON_STARTUP`
 
 **改进**
 
-- 流式问答接通前端：`/api/chat/stream` 改为事件流，首帧推 `contexts`、随后推 `delta`，响应头带 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no`；前端侧栏可选「流式问答 / Agent 工具调用」，流式模式用 `requests` 流式读取边收边渲染，并显示上一轮耗时
+- 新增 `POST /api/agent/chat/stream`：Agent 对话流式接口，先推 `status`、再推工具检索到的 `contexts`、随后逐 token 推 `content`，结束推 `done`；决策阶段用独立的小输出模型实例（`num_predict=64`、`temperature=0`），只有最终作答走流式生成
+- Agent 追问兜底：会话历史非空且问题很短（≤24 字、含指代词）时先强制检索一次，避免 7B 把追问判成「不需要查知识库」后用自身知识编造；同一 `tool:params` 重复出现即终止，防止原地打转
+- 流式问答接通前端：`/api/chat/stream` 改为事件流，首帧推 `contexts`、随后推 `delta`，响应头带 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no`；前端用 `requests` 流式读取边收边渲染，并显示上一轮耗时
 - `rag_service` 抽出 `_prepare_context()`，同步问答、流式字符串、流式事件流共用同一段检索与精排逻辑，避免三条路径参数漂移
 - 前端「构建知识库」改为「上传文件 / 服务器路径」两种方式
-- 前端 Agent 模式不再额外调用 `/api/chat/qa` 取参考资料（原实现等于每次提问跑两遍完整 RAG，浪费 30 秒以上）
+- 前端对话链路合并为 Agent 流式：移除侧栏「回答模式」切换，统一由 Agent 决策（查知识库 / 计算器 / 时间等），工具检索到的片段回传用于展示参考资料，Agent 模式同时具备溯源能力；同步 `/api/agent/chat` 与 `/api/chat/stream` 保留为开放能力
+- 建库、上传、删除改为「先置进行中状态并刷新、再发请求」两段式：执行期间相关按钮与库选择进入禁用态，重复点击不会产生第二个请求；删除目标已不存在时按幂等处理（`40401` 视为成功）
+- `agent_service` 决策解析失败一律回落为「不调工具」，避免格式错误触发重试死循环；工具返回长度做上限控制
 - 删除知识库时同步回收磁盘目录：记录 segment id → 失效向量库与检索缓存 → 删集合 → 释放 Chroma 共享句柄 → `gc` → 删目录（5 次重试、递增退避）→ 全量扫描孤儿目录；删除失败降级为日志，接口语义不受影响
 - RRF 融合去重键由 `page_content` 改为「`source` + 内容」，内容相同但来源不同的片段各自保留，溯源不再丢失来源
 - 精排输入截断由 512 调整为 256 且可配置：20 对打分从 8.58 秒降到 6.89 秒，5 个问题 Top3 命中与 512 完全一致；`use_fp16` 仅在 CUDA 可用时开启（CPU 上无收益）
