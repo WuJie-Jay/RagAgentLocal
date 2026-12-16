@@ -26,21 +26,19 @@ from config.prompts import RAG_CHAT_PROMPT
 
 class RagService:
     @staticmethod
-    def chat(
+    def _prepare_context(
         query: str,
         collection_name: str = None,
         top_k: int = None,
         mode: str = None,
         enable_rerank: bool = None,
         enable_rewrite: bool = None,
-        history: list = None,
-        return_context: bool = False
+        history: list = None
     ):
         """
-        RAG 问答主入口
-        :param return_context: 是否返回参考上下文，用于前端溯源
+        检索 → 精排 → 拼接上下文，同步与流式两条链路共用
+        :return: (context_text, contexts_for_return)
         """
-        # 参数优先级：传参 > 全局配置 > 默认值
         collection_name = collection_name or RAG_DEFAULT_COLLECTION
         mode = mode or RAG_DEFAULT_MODE
         enable_rerank = enable_rerank if enable_rerank is not None else RAG_ENABLE_RERANK
@@ -73,7 +71,26 @@ class RagService:
                 "content": doc.page_content,
                 "metadata": doc.metadata
             })
-        context = "\n\n".join(context_segments)
+        return "\n\n".join(context_segments), contexts_for_return
+
+    @staticmethod
+    def chat(
+        query: str,
+        collection_name: str = None,
+        top_k: int = None,
+        mode: str = None,
+        enable_rerank: bool = None,
+        enable_rewrite: bool = None,
+        history: list = None,
+        return_context: bool = False
+    ):
+        """
+        RAG 问答主入口
+        :param return_context: 是否返回参考上下文，用于前端溯源
+        """
+        context, contexts_for_return = RagService._prepare_context(
+            query, collection_name, top_k, mode, enable_rerank, enable_rewrite, history
+        )
 
         # 5. 大模型生成
         prompt = ChatPromptTemplate.from_template(RAG_CHAT_PROMPT)
@@ -152,41 +169,43 @@ class RagService:
         原生 Token 级流式问答
         逐 Token 生成并返回，用于 SSE 流式输出
         :yield: 每次返回一个字符串片段
+        注意：流式路径不做答案相关性自检（逐 Token 输出时无法事后改写），
+              幻觉兜底只在非流式的 chat() 生效。
         """
-        # 参数优先级：传参 > 全局配置 > 默认值
-        collection_name = collection_name or RAG_DEFAULT_COLLECTION
-        mode = mode or RAG_DEFAULT_MODE
-        enable_rerank = enable_rerank if enable_rerank is not None else RAG_ENABLE_RERANK
-        enable_rewrite = enable_rewrite if enable_rewrite is not None else RAG_ENABLE_REWRITE
-        top_k = top_k or RAG_DEFAULT_TOP_K
+        context, _ = RagService._prepare_context(
+            query, collection_name, top_k, mode, enable_rerank, enable_rewrite, history
+        )
 
-        # 1. 查询改写
-        search_query = query
-        if enable_rewrite and history:
-            search_query = rewrite_query(query, history)
-
-        # 2. 第一阶段：粗排检索
-        recall_k = RAG_RECALL_TOP_K if enable_rerank else top_k
-        if mode == "ensemble":
-            docs = ensemble_retrieve(search_query, collection_name, top_k=recall_k)
-        else:
-            docs = similarity_search(search_query, collection_name, top_k=recall_k)
-
-        # 3. 第二阶段：精排
-        if enable_rerank:
-            docs = rerank_documents(search_query, docs, top_n=RAG_RERANK_TOP_N)
-            docs = docs[:top_k]
-
-        # 4. 拼接上下文
-        context_segments = []
-        for idx, doc in enumerate(docs, 1):
-            context_segments.append(f"[资料{idx}]\n{doc.page_content}")
-        context = "\n\n".join(context_segments)
-
-        # 5. 大模型原生流式生成
+        # 大模型原生流式生成
         prompt = ChatPromptTemplate.from_template(RAG_CHAT_PROMPT)
         chain = prompt | get_llm() | StrOutputParser()
 
         # 逐 Token 产出
         for chunk in chain.stream({"context": context, "question": query}):
             yield chunk
+
+    @staticmethod
+    def stream_chat_events(
+        query: str,
+        collection_name: str = None,
+        top_k: int = None,
+        mode: str = None,
+        enable_rerank: bool = None,
+        enable_rewrite: bool = None,
+        history: list = None
+    ):
+        """
+        带溯源信息的流式事件流，供 SSE 接口使用
+        事件顺序：先一段 contexts（检索完成后立刻推送，前端可先渲染参考资料），随后逐 token 的 delta
+        :yield: {"type": "contexts"|"delta", "data": ...}
+        """
+        context, contexts = RagService._prepare_context(
+            query, collection_name, top_k, mode, enable_rerank, enable_rewrite, history
+        )
+        yield {"type": "contexts", "data": contexts}
+
+        prompt = ChatPromptTemplate.from_template(RAG_CHAT_PROMPT)
+        chain = prompt | get_llm() | StrOutputParser()
+        for chunk in chain.stream({"context": context, "question": query}):
+            if chunk:
+                yield {"type": "delta", "data": chunk}

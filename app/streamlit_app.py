@@ -33,7 +33,8 @@ def init_session_state():
         "stats_data": {},
         "show_delete_confirm": False,
         "is_generating": False,
-        "temp_answer": ""
+        "temp_answer": "",
+        "answer_mode": "流式问答"
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -81,6 +82,54 @@ def refresh_kb_list():
     return False
 
 
+def stream_rag_answer(question: str, collection_name: str, placeholder):
+    """
+    消费 /api/chat/stream 的 SSE 流，边收边渲染（真流式）
+    :return: (answer, contexts)
+    """
+    answer = ""
+    contexts = []
+    payload = {
+        "question": question,
+        "collection_name": collection_name,
+        "mode": "ensemble",
+        "enable_rerank": True,
+        "top_k": 3
+    }
+    try:
+        with requests.post(
+            f"{API_BASE}/api/chat/stream",
+            json=payload,
+            stream=True,
+            timeout=(10, 300)
+        ) as resp:
+            if resp.status_code != 200:
+                return f"请求失败：HTTP {resp.status_code}", []
+
+            for raw in resp.iter_lines(decode_unicode=True):
+                if not raw or not raw.startswith("data: "):
+                    continue
+                try:
+                    event = json.loads(raw[len("data: "):])
+                except json.JSONDecodeError:
+                    continue
+
+                if "contexts" in event:
+                    contexts = event.get("contexts") or []
+                elif "content" in event:
+                    answer += event["content"]
+                    placeholder.markdown(answer + "▌")
+                    st.session_state.temp_answer = answer
+                elif event.get("done"):
+                    break
+                elif "error" in event:
+                    return answer or f"生成失败：{event['error']}", contexts
+    except Exception as e:
+        return answer or f"连接失败：{str(e)}", contexts
+
+    return answer, contexts
+
+
 if not st.session_state.kb_list_loaded:
     refresh_kb_list()
 
@@ -88,6 +137,16 @@ if not st.session_state.kb_list_loaded:
 # ===================== 侧边栏 =====================
 with st.sidebar:
     st.markdown("### 🤖 企业级智能知识库 Agent 系统")
+    st.divider()
+
+    st.subheader("回答模式")
+    st.radio(
+        "回答模式",
+        options=["流式问答", "Agent 工具调用"],
+        key="answer_mode",
+        label_visibility="collapsed",
+        help="流式问答：检索后逐字返回，附带参考资料；Agent 工具调用：模型自主决定是否调工具，不返回参考资料"
+    )
     st.divider()
 
     st.subheader("知识库管理")
@@ -176,30 +235,58 @@ with st.sidebar:
     st.divider()
 
     st.subheader("构建知识库")
-    file_path = st.text_input("文档本地路径", placeholder="支持 .md .txt .pdf .docx")
     new_kb_name = st.text_input("知识库名称", value="new_kb")
 
-    if st.button("✅ 开始构建", use_container_width=True, type="primary"):
-        if not file_path or not new_kb_name:
-            st.warning("请填写完整路径和知识库名称")
-        else:
-            with st.spinner("正在解析文档并构建知识库..."):
-                res = api_post("/api/kb/build", {
-                    "file_path": file_path,
-                    "collection_name": new_kb_name
-                })
-                if res.get("code") == 200:
-                    data = res.get("data", {})
-                    st.success(f"""
-                    ✅ 构建成功
-                    - 知识库：{data.get('collection', '')}
-                    - 分块数量：{data.get('chunk_count', 0)}
-                    """)
-                    refresh_kb_list()
-                    st.session_state.current_kb = new_kb_name
-                    st.rerun()
-                else:
-                    st.error(f"构建失败：{res.get('message', '未知错误')}")
+    def _after_build_ok(res, kb_name):
+        data = res.get("data", {})
+        st.success(f"""
+        ✅ 构建成功
+        - 知识库：{data.get('collection', '')}
+        - 分块数量：{data.get('chunk_count', 0)}
+        """)
+        refresh_kb_list()
+        st.session_state.current_kb = kb_name
+        st.rerun()
+
+    tab_upload, tab_path = st.tabs(["上传文件", "服务器路径"])
+
+    with tab_upload:
+        uploaded_file = st.file_uploader("选择文档", type=["md", "txt", "pdf", "docx"])
+        if st.button("⬆️ 上传并构建", use_container_width=True, type="primary"):
+            if not uploaded_file or not new_kb_name:
+                st.warning("请选择文件并填写知识库名称")
+            else:
+                with st.spinner("正在上传、解析并构建知识库..."):
+                    try:
+                        resp = requests.post(
+                            f"{API_BASE}/api/kb/upload",
+                            files={"file": (uploaded_file.name, uploaded_file.getvalue())},
+                            data={"collection_name": new_kb_name},
+                            timeout=300
+                        )
+                        res = resp.json()
+                    except Exception as e:
+                        res = {"code": -1, "message": f"上传失败：{str(e)}"}
+                    if res.get("code") == 200:
+                        _after_build_ok(res, new_kb_name)
+                    else:
+                        st.error(f"构建失败：{res.get('message', '未知错误')}")
+
+    with tab_path:
+        file_path = st.text_input("文档本地路径", placeholder="需位于 ALLOWED_DOC_DIRS 白名单目录内")
+        if st.button("✅ 开始构建", use_container_width=True, type="primary"):
+            if not file_path or not new_kb_name:
+                st.warning("请填写完整路径和知识库名称")
+            else:
+                with st.spinner("正在解析文档并构建知识库..."):
+                    res = api_post("/api/kb/build", {
+                        "file_path": file_path,
+                        "collection_name": new_kb_name
+                    }, timeout=300)
+                    if res.get("code") == 200:
+                        _after_build_ok(res, new_kb_name)
+                    else:
+                        st.error(f"构建失败：{res.get('message', '未知错误')}")
 
     st.divider()
 
@@ -211,11 +298,16 @@ with st.sidebar:
         st.session_state.temp_answer = ""
         st.rerun()
 
-    st.caption("v1.4.0 · 全本地化部署")
+    st.caption("v1.5.0 · 全本地化部署")
 
 
 # ===================== 主区域 =====================
-st.caption(f"当前知识库：**{st.session_state.current_kb}** | 模式：Agent 智能体")
+_mode_label = "流式问答" if st.session_state.answer_mode == "流式问答" else "Agent 智能体"
+_elapsed = getattr(st.session_state, "last_elapsed", None)
+_caption = f"当前知识库：**{st.session_state.current_kb}** | 模式：{_mode_label}"
+if _mode_label == "流式问答" and _elapsed:
+    _caption += f" | 上一轮耗时：{_elapsed}s"
+st.caption(_caption)
 st.divider()
 
 if not st.session_state.kb_list_loaded:
@@ -282,41 +374,41 @@ if st.session_state.is_generating:
         message_placeholder = st.empty()
         full_answer = ""
         contexts = []
+        last_user_msg = st.session_state.messages[-1]["content"]
 
-        with st.spinner("Agent 思考中..."):
-            last_user_msg = st.session_state.messages[-1]["content"]
-            res = api_post("/api/agent/chat", {
-                "session_id": st.session_state.session_id,
-                "question": last_user_msg,
-                "collection_name": st.session_state.current_kb,
-                "max_steps": 5
-            }, timeout=180)
+        if st.session_state.answer_mode == "流式问答":
+            # 真流式：边生成边渲染，检索完成即先拿到参考资料
+            start_time = time.time()
+            full_answer, contexts = stream_rag_answer(
+                last_user_msg,
+                st.session_state.current_kb,
+                message_placeholder
+            )
+            elapsed = time.time() - start_time
+            st.session_state.last_elapsed = round(elapsed, 1)
+        else:
+            with st.spinner("Agent 思考中..."):
+                res = api_post("/api/agent/chat", {
+                    "session_id": st.session_state.session_id,
+                    "question": last_user_msg,
+                    "collection_name": st.session_state.current_kb,
+                    "max_steps": 5
+                }, timeout=180)
 
-            if res.get("code") == 200:
-                full_answer = res.get("data", {}).get("answer", "")
-            else:
-                full_answer = res.get("message", "请求失败")
+                if res.get("code") == 200:
+                    full_answer = res.get("data", {}).get("answer", "")
+                else:
+                    full_answer = res.get("message", "请求失败")
 
-        # 逐字打字 + 实时存盘，防止打断丢失
-        for i in range(len(full_answer)):
-            current_text = full_answer[:i+1]
-            message_placeholder.markdown(current_text + "▌")
-            st.session_state.temp_answer = current_text
-            time.sleep(0.02)
+            # 逐字打字 + 实时存盘，防止打断丢失
+            for i in range(len(full_answer)):
+                current_text = full_answer[:i+1]
+                message_placeholder.markdown(current_text + "▌")
+                st.session_state.temp_answer = current_text
+                time.sleep(0.02)
 
         message_placeholder.markdown(full_answer)
         st.session_state.temp_answer = full_answer
-
-        # 获取参考资料
-        ctx_res = api_post("/api/chat/qa", {
-            "question": last_user_msg,
-            "collection_name": st.session_state.current_kb,
-            "mode": "ensemble",
-            "enable_rerank": True,
-            "top_k": 3
-        })
-        if ctx_res.get("code") == 200:
-            contexts = ctx_res.get("data", {}).get("contexts", [])
 
         # 渲染当前回答的参考资料
         if contexts:

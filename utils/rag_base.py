@@ -27,6 +27,7 @@ from config.settings import (
     LLM_NUM_CTX,
     LLM_NUM_THREAD,
     RAG_HYBRID_WEIGHTS,
+    RERANK_MAX_LENGTH,
     ENABLE_RETRIEVE_CACHE,
     RETRIEVE_CACHE_EXPIRE
 )
@@ -73,7 +74,14 @@ def get_llm():
 def get_reranker():
     global _reranker
     if _reranker is None:
-        _reranker = FlagReranker("BAAI/bge-reranker-base", use_fp16=True)
+        import torch
+        # fp16 只在有 CUDA 时才有收益：CPU 上 fp16 需要来回转换，实测与 fp32 同速
+        use_fp16 = torch.cuda.is_available()
+        _reranker = FlagReranker(
+            "BAAI/bge-reranker-base",
+            use_fp16=use_fp16,
+            max_length=RERANK_MAX_LENGTH
+        )
     return _reranker
 
 
@@ -114,6 +122,13 @@ def _clear_cache_by_collection(collection_name: str):
         del _retrieve_cache[k]
 
 
+def invalidate_collection_cache(collection_name: str):
+    """建库/删库后统一失效三类缓存：向量库实例、BM25 检索器、检索结果"""
+    _vector_db_cache.pop(collection_name, None)
+    _bm25_cache.pop(collection_name, None)
+    _clear_cache_by_collection(collection_name)
+
+
 # ========== 向量库基础能力 ==========
 def build_vector_db(file_path: str, collection_name: str = "default", chunks: list = None):
     """
@@ -132,10 +147,8 @@ def build_vector_db(file_path: str, collection_name: str = "default", chunks: li
         persist_directory=CHROMA_PERSIST_DIR
     )
 
-    # 构建完成后失效该集合的向量库实例与检索缓存，保证下次读取到最新数据
-    _vector_db_cache.pop(collection_name, None)
-    _bm25_cache.pop(collection_name, None)
-    _clear_cache_by_collection(collection_name)
+    # 构建完成后失效该集合的缓存，保证下次读取到最新数据
+    invalidate_collection_cache(collection_name)
 
     print(f"向量库构建完成，已持久化到 {CHROMA_PERSIST_DIR}")
     return vector_db
@@ -166,8 +179,20 @@ def similarity_search(query: str, collection_name: str = "default", top_k: int =
 
 
 # ========== 混合检索能力 ==========
+def _doc_identity(doc) -> str:
+    """
+    融合用的文档标识：来源 + 内容
+    v1.4.1 修正：早期只用 page_content 作键，不同文档里出现相同段落时会被合并，
+    导致溯源只剩其中一个来源；带上 source 后可分别保留。
+    """
+    source = ""
+    if getattr(doc, "metadata", None):
+        source = str(doc.metadata.get("source", ""))
+    return f"{source}\x00{doc.page_content}"
+
+
 def rrf_fuse(rank_lists, weights=None, k=60):
-    """RRF 倒数秩融合算法"""
+    """RRF 倒数秩融合算法（按「来源 + 内容」去重，保留各自的来源信息）"""
     if weights is None:
         weights = [1.0] * len(rank_lists)
 
@@ -177,7 +202,7 @@ def rrf_fuse(rank_lists, weights=None, k=60):
     for list_idx, rank_list in enumerate(rank_lists):
         weight = weights[list_idx]
         for rank, doc in enumerate(rank_list, 1):
-            doc_id = doc.page_content
+            doc_id = _doc_identity(doc)
             doc_map[doc_id] = doc
             scores[doc_id] = scores.get(doc_id, 0) + weight * (1 / (k + rank))
 

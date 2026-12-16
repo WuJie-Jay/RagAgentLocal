@@ -19,8 +19,14 @@ ALLOWED_DOC_DIRS = [
     for p in os.getenv("ALLOWED_DOC_DIRS", DEFAULT_ALLOWED_DOC_DIRS).split(os.pathsep)
     if p.strip()
 ]
+# 上传文件落盘目录固定加入白名单，避免上传后又被自己的校验拦住
+_upload_abs = os.path.abspath(os.path.expanduser(UPLOAD_DIR))
+if _upload_abs not in ALLOWED_DOC_DIRS:
+    ALLOWED_DOC_DIRS.append(_upload_abs)
 # 允许入库的文件类型：与 utils/document_loader.py 的解析器保持一致
 ALLOWED_DOC_EXTENSIONS = [".md", ".txt", ".pdf", ".docx"]
+# 上传文件体积上限（MB）：本地单机场景够用，也避免误传大文件把内存打满
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
 
 # ===================== 大模型配置 =====================
 # [v1.3.0 改动] 支持环境变量覆盖：容器内需指向宿主机 Ollama（host.docker.internal）
@@ -74,6 +80,12 @@ RETRIEVE_CACHE_EXPIRE = 300     # 缓存过期时间（秒）
 # 精排模型由 utils/rag_base.py 通过 HuggingFace 仓库名 "BAAI/bge-reranker-base" 加载，
 # 原 RERANK_MODEL_PATH 配置项从未被代码引用，已移除，避免误以为模型需放在 ./models 下。
 # 容器内复用宿主机缓存：挂载 ~/.cache/huggingface 并设置 HF_HUB_OFFLINE=1 即可离线加载。
+
+# 精排输入截断长度：CPU 推理下 512 过长，256 与 512 在本项目语料上的 Top3 结果一致，耗时下降约 20%
+RERANK_MAX_LENGTH = int(os.getenv("RERANK_MAX_LENGTH", "256"))
+
+# 服务启动后在后台线程预热精排模型，避免首个问题额外承担约 10 秒的模型加载开销
+WARMUP_ON_STARTUP = os.getenv("WARMUP_ON_STARTUP", "1") != "0"
 
 # ===================== Agent 配置 =====================
 AGENT_DEFAULT_MAX_STEPS = 5

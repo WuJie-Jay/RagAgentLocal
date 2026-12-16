@@ -1,5 +1,5 @@
 """
-本地化 RAG 智能知识库后端 API 服务 V1.4.0
+本地化 RAG 智能知识库后端 API 服务 V1.5.0
 全量业务接口 + 原生流式输出 + 统一错误码 + 分级异常处理 + 完整会话管理
 """
 import os
@@ -7,10 +7,12 @@ import sys
 import json
 import time
 import re
+import threading
+from contextlib import asynccontextmanager
 from typing import Optional, List, Dict
 
 import requests
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -25,7 +27,16 @@ from config.settings import (
     ALLOWED_DOC_DIRS,
     ALLOWED_DOC_EXTENSIONS,
     CHROMA_PERSIST_DIR,
+    MAX_UPLOAD_MB,
     OLLAMA_BASE_URL,
+    UPLOAD_DIR,
+    WARMUP_ON_STARTUP,
+)
+from utils.chroma_maintenance import (
+    collect_segment_ids_for_delete,
+    release_chroma_handles,
+    remove_segment_dirs,
+    sweep_orphan_segments,
 )
 
 # ===================== 连接类异常集合（按类型判错，文本匹配仅作兜底） =====================
@@ -47,10 +58,40 @@ _CONNECT_EXCEPTIONS += (
 )
 
 # ===================== 应用初始化 =====================
+def _warmup_models():
+    """
+    后台预热：精排模型加载约 7-10 秒；向量模型首次调用会触发 Ollama 载入，建库前先跑一次
+    两者都在后台线程完成，不阻塞服务启动，也不让首个用户请求承担这部分开销
+    """
+    start = time.time()
+    try:
+        from utils.rag_base import get_embeddings
+        get_embeddings().embed_query("预热")
+        print(f"[预热] 向量模型就绪，耗时 {time.time() - start:.1f}s")
+    except Exception as e:  # 预热失败不影响服务启动，首个请求会重新尝试
+        print(f"[预热] 向量模型加载失败（不影响启动）：{str(e)}")
+
+    start = time.time()
+    try:
+        from utils.rag_base import get_reranker
+        get_reranker()
+        print(f"[预热] 精排模型就绪，耗时 {time.time() - start:.1f}s")
+    except Exception as e:
+        print(f"[预热] 精排模型加载失败（不影响启动）：{str(e)}")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if WARMUP_ON_STARTUP:
+        threading.Thread(target=_warmup_models, daemon=True, name="model-warmup").start()
+    yield
+
+
 app = FastAPI(
     title="企业级智能知识库 Agent API",
     description="本地化部署 · 多路检索 · 二阶段精排 · Agent 工具调用 · 原生流式输出",
-    version="1.4.0"
+    version="1.5.0",
+    lifespan=lifespan
 )
 
 # 跨域配置
@@ -200,7 +241,7 @@ def append_session_history(session_id: str, user_msg: str, assistant_msg: str):
 def health_check():
     return ApiResponse.success(data={
         "status": "online",
-        "version": "1.4.0"
+        "version": "1.5.0"
     })
 
 
@@ -289,6 +330,52 @@ def build_knowledge_base(req: BuildKBRequest):
         return ApiResponse.error(FILE_ERROR, f"{FILE_ERROR_MSG}：{str(e)}")
 
 
+@app.post("/api/kb/upload", summary="上传文档并构建知识库")
+async def upload_and_build(
+    file: UploadFile = File(...),
+    collection_name: Optional[str] = Form(None),
+):
+    """
+    浏览器上传通道：文件先落盘到 UPLOAD_DIR，再复用单文件建库链路
+    与 /api/kb/build 的区别只在「文件从哪来」，入库逻辑完全一致
+    """
+    collection = collection_name or "default"
+    err = validate_collection_name(collection)
+    if err:
+        return ApiResponse.error(PARAM_ERROR, f"{PARAM_ERROR_MSG}：{err}")
+
+    # 文件名只取 basename，防止用 ../ 之类的名字把文件写到白名单目录之外
+    safe_name = os.path.basename((file.filename or "").replace("\\", "/"))
+    ext = os.path.splitext(safe_name)[1].lower()
+    if ext not in ALLOWED_DOC_EXTENSIONS:
+        return ApiResponse.error(
+            PARAM_ERROR,
+            f"{PARAM_ERROR_MSG}：不支持的文件类型「{ext or '无扩展名'}」，仅支持 {' / '.join(ALLOWED_DOC_EXTENSIONS)}"
+        )
+
+    content = await file.read()
+    if not content:
+        return ApiResponse.error(PARAM_ERROR, "上传文件为空")
+    if len(content) > MAX_UPLOAD_MB * 1024 * 1024:
+        return ApiResponse.error(PARAM_ERROR, f"文件超过 {MAX_UPLOAD_MB}MB 上限")
+
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    save_path = os.path.join(UPLOAD_DIR, safe_name)
+    # 同名文件不覆盖，加序号区分，避免历史资料被悄悄替换
+    if os.path.exists(save_path):
+        stem, suffix = os.path.splitext(safe_name)
+        save_path = os.path.join(UPLOAD_DIR, f"{stem}_{int(time.time())}{suffix}")
+
+    try:
+        with open(save_path, "wb") as f:
+            f.write(content)
+        result = document_service.build_single_kb(save_path, collection_name=collection)
+        result["saved_path"] = save_path
+        return ApiResponse.success(data=result)
+    except Exception as e:
+        return ApiResponse.error(FILE_ERROR, f"{FILE_ERROR_MSG}：{str(e)}")
+
+
 @app.post("/api/kb/delete", summary="删除指定知识库")
 def delete_knowledge_base(req: CollectionRequest):
     err = validate_collection_name(req.collection_name)
@@ -297,13 +384,10 @@ def delete_knowledge_base(req: CollectionRequest):
 
     try:
         import chromadb
-        import shutil
         import gc
-        import stat
         import time
-        from config.settings import CHROMA_PERSIST_DIR
 
-        # 1. 连接数据库，提前记录待删除的集合ID
+        # 1. 连接数据库，删除前记录该集合的 segment id（删除后 sqlite 里就查不到了）
         client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
         collections = [col.name for col in client.list_collections()]
         if req.collection_name not in collections:
@@ -311,43 +395,47 @@ def delete_knowledge_base(req: CollectionRequest):
             gc.collect()
             return ApiResponse.error(RESOURCE_NOT_FOUND, f"知识库「{req.collection_name}」不存在")
 
-        collection = client.get_collection(req.collection_name)
-        collection_id = str(collection.id)
-        target_dir = os.path.join(CHROMA_PERSIST_DIR, collection_id)
+        segment_ids = collect_segment_ids_for_delete(req.collection_name)
 
-        # 2. 删除集合元数据
+        # 2. 先失效进程内缓存：缓存里的向量库实例拿着文件句柄，不放手就删不掉目录
+        from utils.rag_base import invalidate_collection_cache
+        invalidate_collection_cache(req.collection_name)
+
+        # 3. 删除集合元数据，并释放 chromadb 共享实例
         client.delete_collection(req.collection_name)
-
-        # 3. 彻底释放数据库连接，解除Windows文件占用
-        del collection
         del client
+        release_chroma_handles()
         gc.collect()
-        time.sleep(0.1)  # 短暂等待句柄释放
+        time.sleep(0.2)
 
-        # 4. 强制删除物理目录，最多重试3次，适配Windows占用延迟
-        dir_deleted = False
-        if os.path.exists(target_dir):
-            def _rm_readonly(func, path, _):
-                os.chmod(path, stat.S_IWRITE)
-                func(path)
-
-            for retry in range(3):
-                try:
-                    shutil.rmtree(target_dir, onerror=_rm_readonly)
-                    if not os.path.exists(target_dir):
-                        dir_deleted = True
-                        break
-                except Exception:
-                    time.sleep(0.2)
-                    continue
+        # 4. 按 segment id 清理 HNSW 磁盘目录，并顺带扫描历史孤儿目录
+        cleaned = remove_segment_dirs(segment_ids)
+        swept = sweep_orphan_segments()
 
         msg = f"知识库「{req.collection_name}」删除成功"
-        if dir_deleted:
-            msg += "，磁盘文件已清理"
-        else:
-            msg += "，元数据已移除，残留文件重启服务后可手动清理"
+        if cleaned["removed"] or swept["removed"]:
+            total = len(cleaned["removed"]) + len(swept["removed"])
+            msg += f"，已清理磁盘目录 {total} 个"
+        if cleaned["failed"] or swept["failed"]:
+            msg += "，部分目录被占用未删除，可调用 /api/kb/cleanup 重试"
 
         return ApiResponse.success(message=msg)
+    except Exception as e:
+        return ApiResponse.error(VECTOR_DB_ERROR, f"{VECTOR_DB_ERROR_MSG}：{str(e)}")
+
+
+@app.post("/api/kb/cleanup", summary="清理向量库孤儿目录")
+def cleanup_vector_db():
+    """
+    维护接口：删除未被数据库引用的 segment 目录（历史删库残留、进程中断产生的半成品）
+    只处理 UUID 命名目录，不触碰其余文件
+    """
+    try:
+        result = sweep_orphan_segments()
+        return ApiResponse.success(
+            data=result,
+            message=f"扫描到孤儿目录 {result['orphan_found']} 个，已清理 {len(result['removed'])} 个"
+        )
     except Exception as e:
         return ApiResponse.error(VECTOR_DB_ERROR, f"{VECTOR_DB_ERROR_MSG}：{str(e)}")
 
@@ -434,29 +522,35 @@ def rag_single_chat(req: ChatRequest):
 @app.post("/api/chat/stream", summary="流式RAG问答（原生Token级 SSE）")
 def rag_stream_chat(req: ChatRequest):
     """
-    原生流式输出，逐 Token 推送
-    前端使用 EventSource 对接，格式：data: {"content": "xxx"}\n\n
+    原生流式输出，逐 Token 推送；首个事件推送检索到的参考资料，便于前端先渲染溯源
+    帧格式：data: {"contexts": [...]} → data: {"content": "..."} × N → data: {"done": true}
     """
     collection = req.collection_name or "default"
 
     def generate():
         try:
-            # 调用原生流式生成
-            for chunk in RagService.stream_chat(
+            # 调用带事件语义的流式生成：contexts 事件 + delta 事件
+            for event in RagService.stream_chat_events(
                 query=req.question,
                 collection_name=collection,
                 top_k=req.top_k,
                 mode=req.mode,
                 enable_rerank=req.enable_rerank
             ):
-                if chunk:
-                    yield f"data: {json.dumps({'content': chunk}, ensure_ascii=False)}\n\n"
+                if event["type"] == "contexts":
+                    yield f"data: {json.dumps({'contexts': event['data']}, ensure_ascii=False)}\n\n"
+                elif event["type"] == "delta" and event["data"]:
+                    yield f"data: {json.dumps({'content': event['data']}, ensure_ascii=False)}\n\n"
             # 结束标记
             yield f"data: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
         except Exception as e:
             yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
 
 
 # ===================== 4. 会话管理接口 =====================
