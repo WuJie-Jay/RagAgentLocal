@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.4.0 |
+| 文档版本 | v1.5.0 |
 | 适用平台 | Windows（Docker Desktop + WSL2）/ Linux（Docker Engine） |
 | 验证环境 | Windows 11 + Docker Desktop，镜像实测 3.38GB |
 
@@ -72,7 +72,7 @@ torch 轮子从 `download.pytorch.org` 拉取，国内直连常读超时。若�
 docker build \
   --build-arg HTTPS_PROXY=http://host.docker.internal:7890 \
   --build-arg HTTP_PROXY=http://host.docker.internal:7890 \
-  -t ragagentlocal:1.4.0 .
+  -t ragagentlocal:1.5.0 .
 ```
 
 代理只对 torch 层生效——`Dockerfile` 在依赖层显式清空了代理变量，避免国内镜像走代理反而更慢。
@@ -89,7 +89,7 @@ docker build \
 结论与常见经验相反：本项目依赖体积大且以官方轮子为主，走官方源反而更快。如你的网络环境相反，可覆盖：
 
 ```bash
-docker build --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple -t ragagentlocal:1.4.0 .
+docker build --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple -t ragagentlocal:1.5.0 .
 ```
 
 ### 4.3 一个容易踩的坑
@@ -114,7 +114,7 @@ docker compose ps
 
 ```bash
 curl http://127.0.0.1:8001/health
-# {"code":200,"message":"success","data":{"status":"online","version":"1.4.0"}}
+# {"code":200,"message":"success","data":{"status":"online","version":"1.5.0"}}
 ```
 
 | 入口 | 地址 |
@@ -199,7 +199,7 @@ docker image prune -f                # 清理悬空镜像，释放构建缓存�
 
 ## 11. 已知限制
 
-1. **镜像标签随版本走**：`docker-compose.yml` 中 `image: ragagentlocal:1.4.0`，升级版本后第一次 `up` 会触发重建；如需复用旧镜像可手工 `docker tag` 到新标签。
+1. **镜像标签随版本走**：`docker-compose.yml` 中 `image: ragagentlocal:1.5.0`，升级版本后第一次 `up` 会触发重建；如需复用旧镜像可手工 `docker tag` 到新标签。
 2. **容器内不跑 GPU 推理**：Windows 容器 GPU 直通链路更长、失败面更大，且 6GB 显存只够一份模型，因此推理固定在宿主机。
 3. **精排模型依赖宿主机缓存**：换机器或清理了 HF 缓存后，需要先在宿主机跑一次问答把模型拉下来。
 4. **数据卷不含模型**：`./data` 只保存向量库与上传目录，模型与缓存都在宿主机，备份时需分别处理。

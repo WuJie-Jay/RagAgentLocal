@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.4.0 |
-| 对应实现 | `api/app.py`（16 个路由） |
+| 文档版本 | v1.5.0 |
+| 对应实现 | `api/app.py`（18 个路由） |
 | 更新日期 | 2026-12-16 |
-| 接口总数 | 16 |
+| 接口总数 | 18 |
 
 ## 1. 通用约定
 
@@ -51,7 +51,9 @@
 | 系统 | GET | `/health/ready` | 依赖就绪检查（Ollama + 向量库） |
 | 知识库 | GET | `/api/kb/list` | 知识库列表 |
 | 知识库 | POST | `/api/kb/build` | 按服务器本地路径建库 |
-| 知识库 | POST | `/api/kb/delete` | 删除知识库 |
+| 知识库 | POST | `/api/kb/upload` | 上传文件并建库（Multipart） |
+| 知识库 | POST | `/api/kb/delete` | 删除知识库，并清理磁盘 segment 目录 |
+| 知识库 | POST | `/api/kb/cleanup` | 扫描并清理孤儿 segment 目录 |
 | 知识库 | POST | `/api/kb/stats` | 知识库统计 |
 | 知识库 | POST | `/api/kb/search` | 相似度检索（不生成答案） |
 | 问答 | POST | `/api/chat/qa` | 单轮问答（非流式） |
@@ -73,7 +75,7 @@
 无参数。
 
 ```json
-{"code": 200, "message": "success", "data": {"status": "online", "version": "1.4.0"}}
+{"code": 200, "message": "success", "data": {"status": "online", "version": "1.5.0"}}
 ```
 
 用于容器健康检查与启动探测，只表示进程存活，**不做模型连通性校验**——Ollama 不可用时该接口仍返回 200。需要确认外部依赖是否真的可用，用 `/health/ready`。
@@ -133,6 +135,31 @@ Ollama 探测超时设为 3 秒，不引入额外依赖。
 {"code": 40001, "message": "参数错误：文件路径不在允许的目录内，可用目录：D:\\PycharmProjects\\RagAgentLocal；D:\\PycharmProjects\\RagAgentLocal\\data\\uploads", "data": null}
 ```
 
+### POST /api/kb/upload
+
+`Content-Type: multipart/form-data`，用于让调用方直接传文件，无需先把文件放到服务器目录。
+
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|---|---|
+| file | form | file | 是 | 待入库文件，需为表单中的文件字段 |
+| collection_name | form | string | 否 | 目标知识库名，默认 `default` |
+
+校验顺序与返回码：
+
+1. 文件名只取 `basename`，路径分隔符被剥离，文件一律落在 `UPLOAD_DIR`（默认 `data/uploads`）内；
+2. 扩展名必须在 `ALLOWED_DOC_EXTENSIONS` 内，否则 `40001`；
+3. 空文件或超过 `MAX_UPLOAD_MB`（默认 20MB）返回 `40001`；
+4. 同名文件不覆盖，改为追加时间戳后缀保存。
+
+落盘后复用 `/api/kb/build` 的建库链路，因此 `UPLOAD_DIR` 在启动时会自动并入 `ALLOWED_DOC_DIRS`，避免上传成功却被路径白名单拦住。
+
+```json
+{
+  "code": 200, "message": "success",
+  "data": {"success": true, "file_name": "upload_probe.md", "collection": "upload_kb", "chunk_count": 1, "message": "知识库构建成功", "saved_path": "…\\data\\uploads\\upload_probe.md"}
+}
+```
+
 ### POST /api/kb/delete
 
 | 参数 | 类型 | 必填 | 说明 |
@@ -140,10 +167,22 @@ Ollama 探测超时设为 3 秒，不引入额外依赖。
 | collection_name | string | 是 | 要删除的知识库 |
 
 ```json
-{"code": 200, "message": "知识库「accept_kb」删除成功，元数据已移除，残留文件重启服务后可手动清理", "data": null}
+{"code": 200, "message": "知识库「perf_kb」删除成功，已清理磁盘目录 1 个", "data": null}
 ```
 
-删除后元数据立即失效，但 Chroma 的磁盘 segment 目录会残留，需手工清理（见验收清单末项）。
+删除流程包含磁盘清理，顺序为：记录集合的 segment id → 失效向量库与检索缓存 → 删除集合 → 释放 Chroma 共享句柄 → `gc` → 删除对应 segment 目录 → 全量扫描一次孤儿目录。Windows 不释放句柄会导致目录占用，因此删除目录带 5 次重试与递增退避；仍失败时只记日志，接口照常返回成功，残留可由 `/api/kb/cleanup` 兜底。
+
+注意：Chroma 的 segment 目录名是 **segment UUID**，与 collection UUID 不同，早期按 collection id 拼路径的做法必然清不掉。
+
+### POST /api/kb/cleanup
+
+无参数，扫描 `data/chroma_db` 下所有 segment 目录，删除当前没有任何集合引用的目录。
+
+```json
+{"code": 200, "message": "success", "data": {"removed": 5, "kept": 2, "details": ["…"]}}
+```
+
+适用于历史残留（早期版本删库只删元数据）或异常退出后的磁盘回收；扫描本身不影响正常集合。
 
 ### POST /api/kb/stats
 
@@ -188,19 +227,26 @@ Ollama 探测超时设为 3 秒，不引入额外依赖。
 }
 ```
 
-`contexts` 的条数等于 `top_k`（资料不足时可能更少）。前端用该字段渲染「查看参考资料」。
+`contexts` 的条数等于 `top_k`（资料不足时可能更少）。该接口在返回前会做一次答案相关性自检，是三条问答路径中唯一带幻觉兜底的；前端流式模式用的 `/api/chat/stream` 不做此检查。
 
 ### POST /api/chat/stream
 
-请求体同上。响应为 `text/event-stream`：
+请求体同 `/api/chat/qa`。响应为 `text/event-stream`，首帧携带本轮参考资料，随后逐 token 推送增量正文：
 
 ```
-data: {"content": "这个"}
-data: {"content": "项目"}
-data: {"done": true}
+data: {"type":"contexts","contexts":[{"content":"…","metadata":{"source":"…","file_type":".md"}}]}
+data: {"type":"delta","content":"这个"}
+data: {"type":"delta","content":"项目"}
+data: {"type":"done"}
 ```
 
-异常时返回 `data: {"error": "..."}` 后结束。该接口已实现但前端当前未接入（前端走 `/api/agent/chat` 同步响应 + 本地逐字渲染）。
+- 首帧 `contexts` 在检索与精排结束后发出，前端可先渲染「参考资料」再等正文；
+- 检索、精排、拼上下文与 `/api/chat/qa` 共用同一段逻辑（`rag_service._prepare_context`），只有生成方式不同；
+- 响应头带 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no`，避免反向代理缓冲把流式吃掉；
+- 异常时推 `data: {"error": "..."}` 后结束；
+- **流式路径不做答案相关性自检**（幻觉兜底只在 `/api/chat/qa` 生效），以免在流式输出后无法撤回。
+
+前端「流式问答」模式即消费该接口，边收边渲染。
 
 ## 5. 会话
 
@@ -285,16 +331,19 @@ data: {"done": true}
 
 ## 7. 前端实际调用情况
 
-前端只使用 16 个接口中的 6 个，其余接口属于开放能力，供外部集成或后续接入：
+前端只使用 18 个接口中的 7 个，其余接口属于开放能力，供外部集成或后续接入：
 
 | 前端功能 | 调用接口 |
 |---|---|
 | 加载知识库列表 | `GET /api/kb/list` |
 | 查询统计 | `POST /api/kb/stats` |
 | 删除知识库 | `POST /api/kb/delete` |
-| 构建知识库 | `POST /api/kb/build` |
-| 对话主链路 | `POST /api/agent/chat` |
-| 渲染参考资料 | `POST /api/chat/qa`（取 `contexts`） |
+| 构建知识库（服务器路径） | `POST /api/kb/build` |
+| 构建知识库（上传文件） | `POST /api/kb/upload` |
+| 对话主链路（流式模式，默认） | `POST /api/chat/stream` |
+| 对话主链路（Agent 模式） | `POST /api/agent/chat` |
+
+侧栏「回答模式」切换两种对话链路：流式模式用 SSE 边收边渲染，并直接从首帧拿到参考资料；Agent 模式展示工具调用过程，但**不再附带参考资料**——早期版本为取参考资料额外调了一次 `/api/chat/qa`，等于每次提问跑两遍完整 RAG，已移除以换取响应速度。
 
 ## 8. 调用示例
 
@@ -303,6 +352,18 @@ data: {"done": true}
 curl -X POST http://127.0.0.1:8001/api/kb/build \
   -H "Content-Type: application/json" \
   -d '{"file_path":"./README.md","collection_name":"demo_kb"}'
+
+# 上传文件建库
+curl -X POST http://127.0.0.1:8001/api/kb/upload \
+  -F "file=@./README.md" -F "collection_name=demo_kb"
+
+# 清理孤儿 segment 目录
+curl -X POST http://127.0.0.1:8001/api/kb/cleanup
+
+# 流式问答
+curl -N -X POST http://127.0.0.1:8001/api/chat/stream \
+  -H "Content-Type: application/json" \
+  -d '{"question":"支持哪些文档格式？","collection_name":"demo_kb","top_k":3}'
 
 # 单轮问答
 curl -X POST http://127.0.0.1:8001/api/chat/qa \
