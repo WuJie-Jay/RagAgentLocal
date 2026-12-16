@@ -3,9 +3,9 @@
 | 项目 | 内容 |
 |---|---|
 | 文档版本 | v1.4.0 |
-| 对应实现 | `api/app.py`（15 个路由） |
+| 对应实现 | `api/app.py`（16 个路由） |
 | 更新日期 | 2026-12-16 |
-| 接口总数 | 15 |
+| 接口总数 | 16 |
 
 ## 1. 通用约定
 
@@ -18,7 +18,9 @@
 
 ### 1.2 HTTP 状态与业务码
 
-**所有接口的 HTTP 状态码恒为 200**，成败由响应体中的 `code` 判断。全局异常处理器同样以 HTTP 200 返回业务错误码，避免前端同时处理两套错误通道。
+**除 `/health/ready` 外，所有接口的 HTTP 状态码恒为 200**，成败由响应体中的 `code` 判断。全局异常处理器同样以 HTTP 200 返回业务错误码，避免前端同时处理两套错误通道。
+
+`/health/ready` 是唯一例外：依赖不可用时返回 HTTP 503，用于容器编排与监控直接判活（详见第 2 节）。
 
 响应结构：
 
@@ -39,13 +41,14 @@
 | 50002 | VECTOR_DB_ERROR | 向量库操作失败 |
 | 50003 | FILE_ERROR | 文件处理失败 |
 
-说明：`50001` 由全局异常处理器按异常文本关键词（connection / refused / ollama）识别，属于启发式判定，非精确异常类型匹配。
+说明：`50001` 默认按异常类型识别（`requests.ConnectionError` / `requests.Timeout` / `httpx.ConnectError` / `httpx.ReadTimeout` 等），类型无法识别时再按文本关键词（connection / refused / ollama）兜底，用于覆盖第三方 SDK 把底层连接错误包装成普通 `Exception` 的情况。分类逻辑见 `api/app.py` 的 `classify_exception`，有单测覆盖。
 
 ### 1.3 接口总览
 
 | 模块 | 方法 | 路径 | 说明 |
 |---|---|---|---|
-| 系统 | GET | `/health` | 健康检查与版本号 |
+| 系统 | GET | `/health` | 存活检查与版本号 |
+| 系统 | GET | `/health/ready` | 依赖就绪检查（Ollama + 向量库） |
 | 知识库 | GET | `/api/kb/list` | 知识库列表 |
 | 知识库 | POST | `/api/kb/build` | 按服务器本地路径建库 |
 | 知识库 | POST | `/api/kb/delete` | 删除知识库 |
@@ -73,7 +76,23 @@
 {"code": 200, "message": "success", "data": {"status": "online", "version": "1.4.0"}}
 ```
 
-用于容器健康检查与启动探测，不做模型连通性校验——Ollama 不可用时该接口仍返回 200。
+用于容器健康检查与启动探测，只表示进程存活，**不做模型连通性校验**——Ollama 不可用时该接口仍返回 200。需要确认外部依赖是否真的可用，用 `/health/ready`。
+
+### GET /health/ready
+
+探测 Ollama 的 `/api/tags` 与 Chroma 持久化目录，任一项不可用即判定未就绪：
+
+```json
+{"code": 200, "message": "ready", "data": {"ollama": {"status": "up", "model_count": 4}, "vector_db": {"status": "up", "collection_count": 2}}}
+```
+
+失败时 HTTP 状态为 503，响应体仍带业务码（Ollama 不通 `50001`，向量库打不开 `50002`）：
+
+```json
+{"code": 50001, "message": "大模型服务连接失败，请检查 Ollama 服务是否启动", "data": {"ollama": {"status": "down", "detail": "Connection refused"}, "vector_db": {"status": "up", "collection_count": 2}}}
+```
+
+Ollama 探测超时设为 3 秒，不引入额外依赖。
 
 ## 3. 知识库管理
 
@@ -91,16 +110,27 @@
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
-| file_path | string | 是 | — | 服务器可访问的本地文件路径 |
+| file_path | string | 是 | — | 服务器可访问的本地文件路径，须落在白名单目录内 |
 | collection_name | string | 否 | `default` | 目标知识库名，不存在则创建 |
 
-扩展名仅支持 `.md` `.txt` `.pdf` `.docx`，其他返回 `40002`。分块参数（500/50）不通过接口传入，需修改 `config/settings.py`。
+两道校验，任一不通过返回 `40001`（参数错误）：
+
+1. **路径白名单**：文件必须位于 `ALLOWED_DOC_DIRS` 之内，默认是项目根目录 + `UPLOAD_DIR`。比较前先做 `realpath`，软链接指向白名单外同样会被拒绝；Windows 跨盘符路径直接判不通过。
+2. **扩展名**：仅支持 `.md` `.txt` `.pdf` `.docx`。
+
+分块参数（500/50）不通过接口传入，需修改 `config/settings.py`。
 
 ```json
 {
   "code": 200, "message": "success",
   "data": {"success": true, "file_name": "README.md", "collection": "accept_kb", "chunk_count": 15, "message": "知识库构建成功"}
 }
+```
+
+越界路径的返回：
+
+```json
+{"code": 40001, "message": "参数错误：文件路径不在允许的目录内，可用目录：D:\\PycharmProjects\\RagAgentLocal；D:\\PycharmProjects\\RagAgentLocal\\data\\uploads", "data": null}
 ```
 
 ### POST /api/kb/delete
@@ -255,7 +285,7 @@ data: {"done": true}
 
 ## 7. 前端实际调用情况
 
-前端只使用 15 个接口中的 6 个，其余接口属于开放能力，供外部集成或后续接入：
+前端只使用 16 个接口中的 6 个，其余接口属于开放能力，供外部集成或后续接入：
 
 | 前端功能 | 调用接口 |
 |---|---|

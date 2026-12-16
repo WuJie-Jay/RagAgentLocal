@@ -2,6 +2,27 @@
 
 本项目遵循语义化版本：`主版本.次版本.修订号`。
 
+## 未发布 — 质量基线
+
+**新增**
+
+- 新增 `tests/`：39 个 pytest 用例，覆盖文本清洗与分块、RRF 融合与检索缓存生命周期、16 个路由中的主链契约、异常分类；涉及向量库 / Ollama / Agent 的用例统一打桩，不联网、不加载模型
+- 新增 `pytest.ini`（`testpaths` / `pythonpath`）与 `requirements-dev.txt`（pytest、pytest-cov、httpx）
+- 新增 `.github/workflows/tests.yml`：CI 只跑不依赖模型权重的预处理链路用例，完整用例集需本地执行
+- 新增 `GET /health/ready`：探测 Ollama 的 `/api/tags` 与 Chroma 持久化目录，未就绪返回 HTTP 503 并带业务码 `50001` / `50002`
+- 新增 `requirements.lock.txt`：由实测环境 `pip freeze` 生成的 153 个包精确组合，剔除测试专用包，用于复现已验证版本
+- 新增配置项 `ALLOWED_DOC_DIRS`（默认项目根目录 + `UPLOAD_DIR`）与 `ALLOWED_DOC_EXTENSIONS`
+
+**改进**
+
+- `POST /api/kb/build` 增加路径白名单校验：白名单外的路径、软链接越界、跨盘符路径、非受支持扩展名一律返回 `40001`，此前可读取服务器任意路径的文档
+- 全局异常处理的错误码识别由「异常文本包含 connection」改为「按具体异常类型捕获」（`requests.ConnectionError` / `requests.Timeout` / `httpx.ConnectError` 等），文本匹配降级为兜底；抽出 `classify_exception` 便于单测
+- `.env.example` 补充 `ALLOWED_DOC_DIRS` 说明与跨平台写法示例
+
+**破坏性变更**
+
+- 建库接口不再接受白名单外的绝对路径。若库文件位于项目目录之外，需通过 `ALLOWED_DOC_DIRS` 显式授权，否则调用会返回 `40001`
+
 ## v1.4.0 — 文档与工程收口
 
 **新增**

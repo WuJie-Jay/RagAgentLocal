@@ -19,6 +19,7 @@
 - **Agent 工具调用**：ReAct 框架自主判断「直接回答 / 查知识库 / 调工具」，内置 5 个工具
 - **流式输出**：SSE 协议逐字推送，前端打字机效果
 - **配置与环境解耦**：数据目录、模型地址、后端地址均支持环境变量覆盖，同一份代码可在本地与容器中运行
+- **工程化基线**：pytest 测试集覆盖检索算法、缓存语义与接口契约；依赖提供精确版本锁定文件；`/health/ready` 探针校验真实依赖状态
 
 ## 系统架构
 
@@ -102,12 +103,17 @@ RagAgentLocal/
 │   ├── chroma_db/            # 向量库持久化目录
 │   └── uploads/              # 上传文档
 ├── docs/                     # 工程文档，见 docs/README.md
+├── tests/                    # pytest 用例（算法 / 缓存 / 接口契约）
+├── .github/workflows/        # GitHub Actions：轻量单测
 ├── Dockerfile                # 应用镜像（CPU 版 torch，不含模型）
 ├── docker-compose.yml        # 前后端双服务编排
 ├── .env.example              # 环境变量模板
 ├── LICENSE
 ├── start.py                  # 本地一键启动
-├── requirements.txt
+├── pytest.ini                # 测试配置
+├── requirements.txt          # 运行依赖（版本下限）
+├── requirements.lock.txt     # 运行依赖（实测精确组合）
+├── requirements-dev.txt      # 测试依赖
 └── CHANGELOG.md
 ```
 
@@ -151,6 +157,17 @@ docker compose up -d --build
 | `DATA_DIR` | `./data` | 数据根目录 |
 | `CHROMA_PERSIST_DIR` | `./data/chroma_db` | 向量库持久化目录 |
 | `UPLOAD_DIR` | `./data/uploads` | 上传文档目录 |
+| `ALLOWED_DOC_DIRS` | 项目根目录 + `UPLOAD_DIR` | 建库接口允许读取的目录白名单，多个用系统路径分隔符隔开 |
+
+## 测试
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest            # 全量：39 个用例，约 1 分钟（含导入 torch 的一次性开销）
+python -m pytest tests/test_text_pipeline.py   # 仅纯逻辑用例，秒级，CI 跑这一组
+```
+
+测试打桩了向量库、Ollama 与 Agent 工具，不联网、不加载模型，可在无 GPU 环境执行。CI 只跑不依赖模型的预处理链路，完整用例需本地执行。
 
 ## 效果数据
 
