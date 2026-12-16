@@ -1,7 +1,7 @@
 # ==========================================================
 # 企业级智能知识库 Agent 系统 —— 统一镜像（后端 + 前端共用）
 # 说明：前后端依赖完全一致，只用一个镜像、两个启动命令，
-#      避免把 2GB 依赖装两遍。构建产物约 1.5-2GB。
+#      避免把 3GB 依赖装两遍。构建产物实测约 3.38GB（见 docs/Docker部署指南.md）。
 # ==========================================================
 FROM python:3.10-slim
 
@@ -27,7 +27,8 @@ RUN pip install --timeout 60 --retries 5 \
         --index-url ${TORCH_INDEX_URL} --extra-index-url https://pypi.org/simple torch
 
 # 依赖层单独一层：只改代码不会触发重装依赖
-# PIP_INDEX_URL 可覆盖：国内更推荐 https://mirrors.aliyun.com/pypi/simple
+# PIP_INDEX_URL 可覆盖：默认官方源在本项目依赖场景下实测比国内镜像更快
+# （实测 pypi.org 637 KB/s vs mirrors.aliyun.com 140 KB/s），如你的网络相反可覆盖为国内源
 # 注意：此层显式清空代理变量，避免国内镜像走代理反而变慢/超时（构建 torch 时才会用到代理）
 ARG PIP_INDEX_URL=https://pypi.org/simple
 COPY requirements.txt .

@@ -12,7 +12,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(BASE_DIR)
 
 API_URL = "http://localhost:8001/health"
-MAX_WAIT = 30  # 最多等待30秒后端启动
+MAX_WAIT = 120  # 最多等待120秒：首次启动需加载 torch 与精排模型，实测 30-35 秒，留足余量
 
 
 def wait_for_api():

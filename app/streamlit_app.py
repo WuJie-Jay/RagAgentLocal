@@ -211,7 +211,7 @@ with st.sidebar:
         st.session_state.temp_answer = ""
         st.rerun()
 
-    st.caption("v1.2.0 · 全本地化部署")
+    st.caption("v1.4.0 · 全本地化部署")
 
 
 # ===================== 主区域 =====================
